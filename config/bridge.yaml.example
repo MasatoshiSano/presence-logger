@@ -36,6 +36,12 @@ retry:
 circuit_breaker:
   permanent_ora_codes: [942, 904, 1017, 1031, 12514]
   half_open_after_seconds: 900
+  # ORA codes that mean "this very row will never be accepted" (ORA-00001 =
+  # duplicate key: the row is already in Oracle). A row that hits one of these is
+  # given up on (status=failed) and never re-sent. Owner decision: once a record
+  # has been rejected as a duplicate, it is not pushed to Oracle again.
+  # If this key is absent the bridge falls back to [1]; write [] to disable.
+  unretryable_ora_codes: [1]
 
 buffer:
   path: "/var/lib/presence-logger/bridge_buf.db"
