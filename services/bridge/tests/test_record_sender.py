@@ -1,6 +1,8 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+import pytest
+
 from services.bridge.src.circuit_breaker import CircuitBreaker
 from services.bridge.src.profile_resolver import ProfileResolver
 from services.bridge.src.record_inbox import RecordInboxEvent, RecordInboxRepository
@@ -246,3 +248,38 @@ def test_failed_duplicate_content_mismatch_does_not_renack(tmp_path):
     mqtt.nacks.clear()
     sender.receive(replace(incoming, t1_status=99))
     assert mqtt.nacks == []
+
+
+# --- sidecar success body: `error_message=` is EMPTY, not absent ----------
+def _jdbc_result(body):
+    from unittest.mock import patch
+
+    from services.bridge.src.oracle_jdbc_client import execute_merge_via_jdbc
+    from services.bridge.tests.test_oracle_jdbc_client import _FakeResponse
+
+    with patch("services.bridge.src.oracle_jdbc_client.urllib.request.urlopen",
+               return_value=_FakeResponse(body)):
+        return execute_merge_via_jdbc(
+            {"host": "h", "port": 1521, "service_name": "s", "user": "u", "password": "p"},
+            proxy_url="http://oracle-jdbc:8086", table_name="T", mk_date="20260610173000",
+            sta_no1="1", sta_no2="2", sta_no3="3", t1_status=3,
+        )
+
+
+@pytest.mark.parametrize("rows", [1, 0])  # 0 = MERGE matched an existing row
+def test_sidecar_success_body_marks_sent_and_acks(tmp_path, rows):
+    result = _jdbc_result(f"rows_affected={rows}\nora_code=\nerror_message=\n")
+    mqtt = _FakeMqtt()
+    d = _deps(tmp_path, ssid="HIME-H-REAP", oracle=_FakeOracle(result), mqtt=mqtt)
+    RecordSender(deps=d).run_once(now=NOW)
+    assert list(d.record_inbox.iter_received_due(now_iso="2099-01-01")) == []
+    assert [a["event_id"] for a in mqtt.acks] == ["r1"]
+    assert mqtt.nacks == []
+
+
+def test_whitespace_only_error_message_is_success(tmp_path):
+    mqtt = _FakeMqtt()
+    d = _deps(tmp_path, ssid="HIME-H-REAP", mqtt=mqtt,
+              oracle=_FakeOracle(_Result(ora_code=None, error_message="  ")))
+    RecordSender(deps=d).run_once(now=NOW)
+    assert [a["event_id"] for a in mqtt.acks] == ["r1"]
