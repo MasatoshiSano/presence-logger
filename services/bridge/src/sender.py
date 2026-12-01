@@ -7,7 +7,7 @@ from services.bridge.src.circuit_breaker import CircuitBreaker
 from services.bridge.src.config import station_for_profile
 from services.bridge.src.inbox import InboxEvent, InboxRepository
 from services.bridge.src.network_watcher import NetworkWatcher
-from services.bridge.src.oracle_client import MergeResult
+from services.bridge.src.oracle_client import MergeResult, merge_succeeded
 from services.bridge.src.profile_resolver import ProfileResolver
 
 # next_retry_at logic mirrors the detector retry module to keep the bridge self-contained.
@@ -120,7 +120,7 @@ class Sender:
             sta_no3=sta["sta_no3"],
             t1_status=t1_status,
         )
-        if result.ora_code is None:
+        if merge_succeeded(result):
             self._d.inbox.mark_sent(
                 event.event_id,
                 mk_date_committed=mk_date,

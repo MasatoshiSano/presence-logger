@@ -209,3 +209,18 @@ def test_sender_skips_when_circuit_open(tmp_path: Path):
     deps.inbox.insert_received(_make_event("e1"))
     sender.run_once(now=datetime(2026, 4, 27, 12, 0, 1, tzinfo=UTC))
     deps.oracle.execute_merge_for_profile.assert_not_called()
+
+
+def test_sender_treats_transport_failure_as_failure_not_sent(tmp_path: Path):
+    # ora_code is None for "jdbc-proxy unreachable"; that must NOT mark sent.
+    sender, deps = _build_sender(
+        tmp_path,
+        merge_result=MergeResult(rows_affected=0, ora_code=None,
+                                 error_message="jdbc-proxy unreachable: boom"),
+    )
+    deps.inbox.insert_received(_make_event("e1"))
+    sender.run_once(now=datetime(2026, 4, 27, 12, 0, 0, tzinfo=UTC))
+    row = deps.inbox.get("e1")
+    assert row.status == "received"
+    assert row.retry_count == 1
+    deps.mqtt.publish_ack.assert_not_called()

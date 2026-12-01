@@ -197,3 +197,32 @@ def test_adapter_propagates_ora_code_from_sidecar_for_breaker():
         )
     assert result.ora_code == 1017
     assert "ORA-01017" in result.error_message
+
+
+# --- unretryable_ora_codes default / templates ------------------------------
+
+def test_unretryable_codes_default_is_duplicate_key_when_key_absent():
+    from services.bridge.src.main import unretryable_ora_codes_from
+    assert unretryable_ora_codes_from({"circuit_breaker": {}}) == frozenset({1})
+    assert unretryable_ora_codes_from({}) == frozenset({1})
+
+
+def test_unretryable_codes_explicit_value_wins_including_empty():
+    from services.bridge.src.main import unretryable_ora_codes_from
+    assert unretryable_ora_codes_from(
+        {"circuit_breaker": {"unretryable_ora_codes": [1, 2290]}}) == frozenset({1, 2290})
+    assert unretryable_ora_codes_from(
+        {"circuit_breaker": {"unretryable_ora_codes": []}}) == frozenset()
+
+
+def test_shipped_bridge_yaml_templates_give_up_on_ora_00001():
+    from pathlib import Path
+
+    import yaml
+
+    from services.bridge.src.main import unretryable_ora_codes_from
+    root = Path(__file__).resolve().parents[3]
+    for rel in ("config/bridge.yaml.example", "config/site/bridge.yaml"):
+        cfg = yaml.safe_load((root / rel).read_text())
+        assert cfg["circuit_breaker"]["unretryable_ora_codes"] == [1], rel
+        assert unretryable_ora_codes_from(cfg) == frozenset({1})

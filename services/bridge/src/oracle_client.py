@@ -24,6 +24,19 @@ class MergeResult:
     error_message: str
 
 
+def merge_succeeded(result: Any) -> bool:
+    """True when a merge result means "the row is in Oracle".
+
+    Success is the absence of both an ORA code and an error message. The
+    success value of `error_message` is "" (both python-oracledb and the JDBC
+    sidecar's `error_message=` line produce it), never None, so a blank
+    message counts as no message. A result with no ORA code but a message is a
+    transport/unknown failure (e.g. "jdbc-proxy unreachable") and is NOT
+    success. rows_affected plays no part: 0 means MERGE matched an existing row.
+    """
+    return result.ora_code is None and not (result.error_message or "").strip()
+
+
 def _extract_ora_code(e: oracledb.DatabaseError) -> tuple[int | None, str]:
     if not e.args or not hasattr(e.args[0], "code"):
         return None, str(e)

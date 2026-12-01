@@ -12,6 +12,7 @@ from typing import Any
 
 from services.bridge.src.circuit_breaker import CircuitBreaker
 from services.bridge.src.network_watcher import NetworkWatcher
+from services.bridge.src.oracle_client import merge_succeeded
 from services.bridge.src.profile_resolver import ProfileResolver
 from services.bridge.src.record_inbox import RecordInboxEvent, RecordInboxRepository
 from services.bridge.src.retry import BackoffPolicy, next_retry_at
@@ -122,7 +123,7 @@ class RecordSender:
             sta_no3=rec.sta_no3,
             t1_status=rec.t1_status,
         )
-        if result.ora_code is None and result.error_message is None:
+        if merge_succeeded(result):
             self._d.record_inbox.mark_sent(
                 rec.event_id, mk_date_committed=rec.mk_date, sent_at_iso=now.isoformat()
             )

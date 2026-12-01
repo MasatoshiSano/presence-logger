@@ -37,6 +37,17 @@ DEFAULT_BRIDGE_YAML = "/etc/presence-logger/bridge.yaml"
 DEFAULT_DEVICE_YAML = "/etc/presence-logger/device.yaml"
 DEFAULT_PROFILES_YAML = "/etc/presence-logger/profiles.yaml"
 DEFAULT_UPCMPFLG_OVERRIDE = cfg_mod.UPCMPFLG_OVERRIDE_FILE
+# ORA-00001 (duplicate key) rows are never re-sent. Used when bridge.yaml has no
+# circuit_breaker.unretryable_ora_codes (hubs built before the key existed).
+DEFAULT_UNRETRYABLE_ORA_CODES = frozenset({1})
+
+
+def unretryable_ora_codes_from(bridge_cfg: dict) -> frozenset[int]:
+    """Absent key -> {1}; an explicit list (even []) is honoured as written."""
+    codes = bridge_cfg.get("circuit_breaker", {}).get("unretryable_ora_codes")
+    if codes is None:
+        return DEFAULT_UNRETRYABLE_ORA_CODES
+    return frozenset(codes)
 
 
 class _OracleAdapter:
@@ -320,9 +331,7 @@ def main() -> int:    # pragma: no cover
             multiplier=bridge_cfg["retry"]["multiplier"],
             cap=bridge_cfg["retry"]["max_delay_seconds"],
         ),
-        unretryable_ora_codes=frozenset(
-            bridge_cfg["circuit_breaker"].get("unretryable_ora_codes", [])
-        ),
+        unretryable_ora_codes=unretryable_ora_codes_from(bridge_cfg),
     ))
 
     running = True
