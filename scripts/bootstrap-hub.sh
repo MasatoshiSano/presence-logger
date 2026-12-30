@@ -12,6 +12,22 @@ set -uo pipefail
 BOOTSTRAP_REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BOOTSTRAP_DIR="${BOOTSTRAP_DIR:-$BOOTSTRAP_REPO_DIR/scripts/bootstrap}"
 
+# オフライン用の USB(.kit/offline)があれば、フェーズ10 に入る前に全体を点検し、
+# 通ったら apt の参照先をキットだけに差し替える。足りなければ何も始めずに止める。
+# キットが無い機械(今の親機)や PRESENCE_ALLOW_NETWORK=1 では何もしない。
+bootstrap_offline_gate() {
+    # shellcheck source=scripts/lib/offline-kit.sh
+    source "$BOOTSTRAP_REPO_DIR/scripts/lib/offline-kit.sh"
+    if offline_kit_network_override "$BOOTSTRAP_REPO_DIR"; then
+        echo "PRESENCE_ALLOW_NETWORK=1 のため、USB のオフライン部品は使わず従来どおりネットで導入します" >&2
+    fi
+    offline_kit_enabled "$BOOTSTRAP_REPO_DIR" || return 0
+    local rc=0
+    offline_kit_preflight "$BOOTSTRAP_REPO_DIR" || rc=$?
+    [ "$rc" -eq 0 ] || return "$rc"
+    offline_kit_enter "$BOOTSTRAP_REPO_DIR" || return 1
+}
+
 bootstrap_discover_phases() {
     local dir="${1:-$BOOTSTRAP_DIR}"
     find "$dir" -maxdepth 1 -name '[0-9][0-9]-*.sh' -type f | sort
@@ -43,6 +59,7 @@ main() {
         echo "該当するフェーズがありません。--list で確認してください" >&2
         return 1
     fi
+    bootstrap_offline_gate || return $?
     local p
     while IFS= read -r p; do
         printf '\n==================== %s ====================\n' "$(basename "$p")"

@@ -11,6 +11,7 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -47,13 +48,18 @@ public class Main {
     // it entirely, the INSERT does not touch the UPCMPFLG column (DB default
     // / NULL applies). Existing rows are never updated -- keeps exactly-once
     // semantics on re-publish.
+    // Oracle treats empty strings as NULL, so an empty station must match NULL.
+    private static final String MERGE_MATCH =
+        "t.MK_DATE = s.MK_DATE AND " +
+        "(t.STA_NO1 = s.STA_NO1 OR (t.STA_NO1 IS NULL AND s.STA_NO1 IS NULL)) AND " +
+        "(t.STA_NO2 = s.STA_NO2 OR (t.STA_NO2 IS NULL AND s.STA_NO2 IS NULL)) AND " +
+        "(t.STA_NO3 = s.STA_NO3 OR (t.STA_NO3 IS NULL AND s.STA_NO3 IS NULL)) AND " +
+        "t.T1_STATUS = s.T1_STATUS";
     private static final String MERGE_SQL_WITHOUT_UPCMPFLG =
         "MERGE INTO %s t " +
         "USING (SELECT ? AS MK_DATE, ? AS STA_NO1, ? AS STA_NO2, " +
         "? AS STA_NO3, ? AS T1_STATUS FROM dual) s " +
-        "ON (t.MK_DATE = s.MK_DATE AND t.STA_NO1 = s.STA_NO1 " +
-        "AND t.STA_NO2 = s.STA_NO2 AND t.STA_NO3 = s.STA_NO3 " +
-        "AND t.T1_STATUS = s.T1_STATUS) " +
+        "ON (" + MERGE_MATCH + ") " +
         "WHEN NOT MATCHED THEN " +
         "INSERT (MK_DATE, STA_NO1, STA_NO2, STA_NO3, T1_STATUS) " +
         "VALUES (s.MK_DATE, s.STA_NO1, s.STA_NO2, s.STA_NO3, s.T1_STATUS)";
@@ -61,9 +67,7 @@ public class Main {
         "MERGE INTO %s t " +
         "USING (SELECT ? AS MK_DATE, ? AS STA_NO1, ? AS STA_NO2, " +
         "? AS STA_NO3, ? AS T1_STATUS, ? AS UPCMPFLG FROM dual) s " +
-        "ON (t.MK_DATE = s.MK_DATE AND t.STA_NO1 = s.STA_NO1 " +
-        "AND t.STA_NO2 = s.STA_NO2 AND t.STA_NO3 = s.STA_NO3 " +
-        "AND t.T1_STATUS = s.T1_STATUS) " +
+        "ON (" + MERGE_MATCH + ") " +
         "WHEN NOT MATCHED THEN " +
         "INSERT (MK_DATE, STA_NO1, STA_NO2, STA_NO3, T1_STATUS, UPCMPFLG) " +
         "VALUES (s.MK_DATE, s.STA_NO1, s.STA_NO2, s.STA_NO3, s.T1_STATUS, s.UPCMPFLG)";
@@ -73,6 +77,7 @@ public class Main {
         HttpServer server = HttpServer.create(new InetSocketAddress("0.0.0.0", port), 16);
         server.createContext("/healthz", Main::healthz);
         server.createContext("/merge", Main::merge);
+        server.createContext("/merge_batch", Main::mergeBatch);
         server.createContext("/cleanup_range", Main::cleanupRange);
         server.createContext("/select_range", Main::selectRange);
         server.createContext("/select_recent", Main::selectRecent);
@@ -90,7 +95,7 @@ public class Main {
         }
     }
 
-    private static void merge(HttpExchange ex) throws IOException {
+    private static synchronized void merge(HttpExchange ex) throws IOException {
         if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
             sendPlain(ex, 405, "error_message=method not allowed\n");
             return;
@@ -147,7 +152,11 @@ public class Main {
         String mergeTemplate = (upcmpflgValue == null)
             ? MERGE_SQL_WITHOUT_UPCMPFLG
             : MERGE_SQL_WITH_UPCMPFLG;
-        try (Connection conn = DriverManager.getConnection(url, props)) {
+        Connection conn = null;
+        boolean committed = false;
+        boolean rolledBack = false;
+        try {
+            conn = DriverManager.getConnection(url, props);
             conn.setAutoCommit(false);
             try (PreparedStatement stmt = conn.prepareStatement(
                     String.format(mergeTemplate, tableName))) {
@@ -161,7 +170,9 @@ public class Main {
                 }
                 rowsAffected = stmt.executeUpdate();
             }
+            verifyBatch(conn, tableName, List.of(form), 1);
             conn.commit();
+            committed = true;
         } catch (SQLException sqlEx) {
             oraCode = sqlEx.getErrorCode() != 0 ? sqlEx.getErrorCode() : null;
             errorMessage = sanitizeOneLine(sqlEx.getMessage());
@@ -169,6 +180,17 @@ public class Main {
         } catch (Exception other) {
             errorMessage = sanitizeOneLine(other.getClass().getSimpleName() + ": " + other.getMessage());
             LOG.log(Level.WARNING, "merge_internal_error: " + errorMessage);
+        } finally {
+            if (conn != null) {
+                if (!committed) {
+                    try { conn.rollback(); rolledBack = true; } catch (SQLException ignored) { }
+                }
+                if (committed || rolledBack) {
+                    try { conn.close(); } catch (SQLException ignored) { }
+                } else {
+                    try { conn.abort(Runnable::run); } catch (Exception ignored) { }
+                }
+            }
         }
 
         StringBuilder sb = new StringBuilder();
@@ -176,6 +198,185 @@ public class Main {
         sb.append("ora_code=").append(oraCode == null ? "" : oraCode.toString()).append('\n');
         sb.append("error_message=").append(errorMessage).append('\n');
         sendPlain(ex, 200, sb.toString());
+    }
+
+    private static final int MAX_BATCH = 50;
+
+    private static void bindRecord(PreparedStatement stmt, Map<String,String> row,
+                                   Integer upcmpflg) throws SQLException {
+        stmt.setString(1, row.get("mk_date"));
+        stmt.setString(2, row.get("sta_no1"));
+        stmt.setString(3, row.get("sta_no2"));
+        stmt.setString(4, row.get("sta_no3"));
+        stmt.setInt(5, Integer.parseInt(row.get("t1_status")));
+        if (upcmpflg != null) stmt.setInt(6, upcmpflg);
+    }
+
+    /** Verify each logical business row exists exactly once inside the transaction. */
+    private static void verifyBatch(Connection conn, String table,
+                                    List<Map<String,String>> rows, int expectedCount) throws SQLException {
+        StringBuilder sources = new StringBuilder();
+        for (int i = 0; i < rows.size(); i++) {
+            if (i > 0) sources.append(" UNION ALL ");
+            sources.append("SELECT ").append(i).append(" AS ROW_NO, ? AS MK_DATE, ")
+                .append("? AS STA_NO1, ? AS STA_NO2, ? AS STA_NO3, ? AS T1_STATUS FROM dual");
+        }
+        String sql = "SELECT s.ROW_NO, COUNT(t.MK_DATE) FROM (" + sources + ") s "
+            + "LEFT JOIN " + table + " t ON (" + MERGE_MATCH + ") "
+            + "GROUP BY s.ROW_NO ORDER BY s.ROW_NO";
+        try (PreparedStatement statement = conn.prepareStatement(sql)) {
+            int bind = 1;
+            for (Map<String,String> row : rows) {
+                for (String key : new String[]{"mk_date", "sta_no1", "sta_no2", "sta_no3"}) {
+                    statement.setString(bind++, row.get(key));
+                }
+                statement.setInt(bind++, Integer.parseInt(row.get("t1_status")));
+            }
+            try (ResultSet result = statement.executeQuery()) {
+                for (int i = 0; i < rows.size(); i++) {
+                    if (!result.next() || result.getInt(1) != i || result.getInt(2) != expectedCount) {
+                        throw new SQLException("unexpected business row count (expected " + expectedCount + ")");
+                    }
+                }
+                if (result.next()) throw new SQLException("unexpected verification result");
+            }
+        }
+    }
+
+    /**
+     * One connection, one prepared-statement batch, one verification query and one commit.
+     * No individual row is declared successful until commit returns. On uncertain commit
+     * or transport failure the whole group must remain pending at the sender.
+     */
+    private static synchronized void mergeBatch(HttpExchange ex) throws IOException {
+        if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
+            sendPlain(ex, 405, "error_message=method not allowed\n");
+            return;
+        }
+        Map<String,String> form;
+        try (InputStream input = ex.getRequestBody()) {
+            byte[] data = input.readNBytes(256 * 1024 + 1);
+            if (data.length > 256 * 1024) {
+                sendPlain(ex, 400, "error_message=batch request too large\n");
+                return;
+            }
+            form = parseForm(new String(data, StandardCharsets.UTF_8));
+        }
+        String table = form.get("table_name");
+        List<Map<String,String>> rows = new ArrayList<>();
+        Integer upcmpflg;
+        Properties props = new Properties();
+        try {
+            if (table == null || !isSafeTableName(table)) throw new IllegalArgumentException();
+            for (String key : new String[]{"url", "user", "password"}) {
+                if (!form.containsKey(key)) throw new IllegalArgumentException();
+            }
+            int count = Integer.parseInt(form.get("count"));
+            if (count < 1 || count > MAX_BATCH) throw new IllegalArgumentException();
+            upcmpflg = form.containsKey("upcmpflg_value") ?
+                Integer.valueOf(form.get("upcmpflg_value")) : null;
+            props.setProperty("user", form.get("user"));
+            props.setProperty("password", form.get("password"));
+            props.setProperty("oracle.net.CONNECT_TIMEOUT", Integer.toString(
+                Integer.parseInt(form.getOrDefault("connect_timeout_ms", "10000"))));
+            props.setProperty("oracle.jdbc.ReadTimeout", Integer.toString(
+                Integer.parseInt(form.getOrDefault("read_timeout_ms", "30000"))));
+            java.util.Set<String> ids = new java.util.HashSet<>();
+            for (int i = 0; i < count; i++) {
+                Map<String,String> row = new HashMap<>();
+                for (String key : new String[]{"event_id", "mk_date", "sta_no1", "sta_no2",
+                                              "sta_no3", "t1_status"}) {
+                    String value = form.get(key + "_" + i);
+                    if (value == null) throw new IllegalArgumentException();
+                    row.put(key, value);
+                }
+                if (!row.get("event_id").matches("[A-Za-z0-9_.-]{1,128}") ||
+                    !ids.add(row.get("event_id")) || !row.get("mk_date").matches("[0-9]{14}")) {
+                    throw new IllegalArgumentException();
+                }
+                Integer.parseInt(row.get("t1_status"));
+                rows.add(row);
+            }
+        } catch (IllegalArgumentException invalid) {
+            sendPlain(ex, 400, "error_message=invalid batch request\n");
+            return;
+        }
+        String phase = "connect";
+        boolean committed = false;
+        boolean rolledBack = false;
+        Integer oraCode = null;
+        String error = "";
+        int[] counts = null;
+        Connection conn = null;
+        try {
+            conn = DriverManager.getConnection(form.get("url"), props);
+            conn.setAutoCommit(false);
+            List<Map<String,String>> writeRows = rows;
+            phase = "execute";
+            String template = upcmpflg == null ? MERGE_SQL_WITHOUT_UPCMPFLG : MERGE_SQL_WITH_UPCMPFLG;
+            counts = new int[rows.size()];
+            if (!writeRows.isEmpty()) {
+                try (PreparedStatement stmt = conn.prepareStatement(String.format(template, table))) {
+                    for (Map<String,String> row : writeRows) {
+                        bindRecord(stmt, row, upcmpflg);
+                        stmt.addBatch();
+                    }
+                    int[] changed = stmt.executeBatch();
+                    if (changed.length != writeRows.size()) throw new SQLException("incomplete batch result");
+                    for (int i = 0; i < changed.length; i++) {
+                        int count = changed[i];
+                        if (count != 0 && count != 1 && count != Statement.SUCCESS_NO_INFO) {
+                            throw new SQLException("unexpected batch update count");
+                        }
+                        counts[rows.indexOf(writeRows.get(i))] = count;
+                    }
+                }
+            }
+            phase = "verify";
+            verifyBatch(conn, table, rows, 1);
+            phase = "commit";
+            conn.commit();
+            committed = true;
+            phase = "committed";
+        } catch (Exception failure) {
+            if (failure instanceof SQLException) {
+                int code = ((SQLException) failure).getErrorCode();
+                oraCode = code > 0 ? code : null;
+            }
+            error = sanitizeOneLine(failure.getClass().getSimpleName() + ": " + failure.getMessage());
+            if (conn != null && !committed) {
+                try {
+                    conn.rollback();
+                    rolledBack = true;
+                } catch (SQLException rollbackError) {
+                    try { conn.abort(Runnable::run); } catch (Exception ignored) { }
+                }
+            }
+            LOG.log(Level.WARNING, "batch_failed phase=" + phase + " ora_code=" + oraCode);
+        } finally {
+            if (conn != null) {
+                if (!committed && !rolledBack) {
+                    try { conn.abort(Runnable::run); } catch (Exception ignored) { }
+                } else {
+                    try { conn.close(); } catch (SQLException ignored) { }
+                }
+            }
+        }
+        StringBuilder reply = new StringBuilder();
+        reply.append("committed=").append(committed).append('\n');
+        reply.append("phase=").append(phase).append('\n');
+        reply.append("rollback_confirmed=").append(rolledBack).append('\n');
+        reply.append("ora_code=").append(oraCode == null ? "" : oraCode).append('\n');
+        reply.append("error_message=").append(error).append('\n');
+        if (committed) {
+            reply.append("count=").append(rows.size()).append('\n');
+            for (int i = 0; i < rows.size(); i++) {
+                reply.append("event_id_").append(i).append('=').append(rows.get(i).get("event_id")).append('\n');
+                reply.append("rows_affected_").append(i).append('=').append(
+                    counts[i] == Statement.SUCCESS_NO_INFO ? 0 : counts[i]).append('\n');
+            }
+        }
+        sendPlain(ex, 200, reply.toString());
     }
 
     /**

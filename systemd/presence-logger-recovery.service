@@ -1,0 +1,12 @@
+[Unit]
+Description=Retry Presence Logger prerequisites without changing AP settings
+PartOf=presence-logger.service
+After=presence-logger.service docker.service NetworkManager.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/presence-logger
+ExecStart=/usr/bin/python3 scripts/start_stack.py --timeout 20 --allow-local-only
+TimeoutStartSec=25
+KillMode=control-group
+TimeoutStopSec=30

@@ -3,12 +3,17 @@
 同一SSIDのAPが2つ生きると子がどちらに繋ぐか不定になり、DEPLOY.md に記録の
 ある相互切断事故と同じ構図になる。AP を上げる *前* に止めるのが要点。
 """
+import itertools
 import os
 import textwrap
 
+import pytest
+
 from scripts.tests.shellhelp import run_bash
+from scripts.tests.wifi_fakes import NORMAL, SWAPPED, clean_env, make_fake_net
 
 SOURCE = "source scripts/bootstrap/50-ap.sh"
+_SEQ = itertools.count()   # 1テスト内で _main を複数回流しても疑似 sysfs が衝突しないように
 
 SITE = textwrap.dedent("""\
     AP_IF=wlan1
@@ -206,10 +211,11 @@ def test_setup_dongle_ap_skips_autoconnect_change_when_ufi_conn_is_empty(tmp_pat
     assert "autoconnect no" not in log
 
 
-def test_setup_dongle_ap_keeps_legacy_default_when_run_by_hand(tmp_path, fake_bin):
-    """手で直接叩く旧来の使い方(UFI_CONN 未設定)は今までどおり。"""
-    env_log = _run_setup_dongle_ap(tmp_path, fake_bin, {})
-    assert "connection modify UFI_103134 connection.autoconnect no" in env_log
+def test_setup_dongle_ap_by_hand_takes_the_home_wifi_from_the_environment(tmp_path, fake_bin):
+    """手で直接叩く使い方(UFI_CONN 未設定)は HOME_SSID を戻り先にする。固定名には落ちない。"""
+    env_log = _run_setup_dongle_ap(tmp_path, fake_bin, {"HOME_SSID": "TEST-HOME"})
+    assert "connection modify TEST-HOME connection.autoconnect no" in env_log
+    assert "UFI_103134" not in env_log
 
 
 def test_wizard_force_still_refuses_a_foreign_ap_with_the_same_ssid(tmp_path, fake_bin):
@@ -241,11 +247,7 @@ _NOTHING_UP = ":"    # 自APは落ちていて、同名APも見えない
 _AP_ADDR_OK = addr_lines((4, "wlan1", "{gw}/24"))
 
 
-def _main(tmp_path, fake_bin, *, route, addr, ap_if_addr="", gw="10.42.0.1",
-          args="", nmcli=_NOTHING_UP, extra_env=None):
-    """50-ap.sh の main を丸ごと流す。setup-dongle-ap.sh と ip は偽物に差し替える。"""
-    site = SITE.replace("AP_GW_IP=10.42.0.1", f"AP_GW_IP={gw}")
-    site += textwrap.dedent("""\
+FULL_SITE_EXTRA = textwrap.dedent("""\
         HUB_HOSTNAME=presence-hub-2
         HUB_MODE=1
         FACTORY_SSID=HIME-H-REAP
@@ -266,12 +268,22 @@ def _main(tmp_path, fake_bin, *, route, addr, ap_if_addr="", gw="10.42.0.1",
         PARENT_STA_NO2=996
         PARENT_STA_NO3=995
         ADMIN_SSID=F660P-sDcS-A
-        """)
+    """)
+
+
+def _main(tmp_path, fake_bin, *, route, addr, ap_if_addr="", gw="10.42.0.1",
+          args="", nmcli=_NOTHING_UP, extra_env=None, ifaces=NORMAL, ap_if=None):
+    """50-ap.sh の main を丸ごと流す。setup-dongle-ap.sh と ip は偽物に差し替える。"""
+    site = SITE.replace("AP_GW_IP=10.42.0.1", f"AP_GW_IP={gw}")
+    if ap_if is not None:
+        site = site.replace("AP_IF=wlan1", f"AP_IF={ap_if}")
+    site += FULL_SITE_EXTRA
     (tmp_path / "site.env").write_text(site, encoding="utf-8")
     setup = tmp_path / "fake-setup-dongle-ap.sh"
-    setup.write_text('echo "setup-dongle-ap called" >> "$FAKE_LOG"\n', encoding="utf-8")
+    setup.write_text('echo "setup-dongle-ap called AP_IF=$AP_IF" >> "$FAKE_LOG"\n',
+                     encoding="utf-8")
     fake_bin("nmcli", nmcli)
-    env = dict(os.environ)
+    env = clean_env(make_fake_net(tmp_path / f"sysfs-{next(_SEQ)}", ifaces))
     env.pop("AP_FORCE", None)
     env.update({
         "SITE_ENV_REPO_DIR": str(tmp_path),
@@ -346,3 +358,176 @@ def test_non_default_gateway_warning_points_at_the_align_tooling(tmp_path, fake_
     assert proc.returncode == 0, proc.stderr
     assert "fleet_ui.child_cli align" in proc.stdout
     assert "変更する必要があります" not in proc.stdout
+
+
+# ---------------------------------------------------------------------------
+# AP の無線は名前でなくドライバで決める(AP_IF=auto / 名前の入れ替わり)
+# ---------------------------------------------------------------------------
+def test_ap_if_auto_resolves_to_the_non_builtin_wireless(tmp_path, fake_bin):
+    # 通常の並び: ドングルは wlan1。auto でも名前を決め打ちせずドライバで選ぶ。
+    _main(tmp_path, fake_bin, route=HEALTHY_ROUTE, addr=HEALTHY_ADDR, ifaces=NORMAL, ap_if="auto")
+    assert "called AP_IF=wlan1" in fake_bin.log.read_text(encoding="utf-8")
+
+
+def test_ap_if_auto_follows_the_swapped_names(tmp_path, fake_bin):
+    # 2026-10-19 の並び: ドングルが wlan0。auto なら wlan0 で AP を立てる。
+    def swap(text):
+        return text.replace("wlan0", "@@").replace("wlan1", "wlan0").replace("@@", "wlan1")
+    _main(tmp_path, fake_bin, route=swap(HEALTHY_ROUTE), addr=swap(HEALTHY_ADDR),
+          ifaces=SWAPPED, ap_if="auto")
+    assert "called AP_IF=wlan0" in fake_bin.log.read_text(encoding="utf-8")
+
+
+def test_stale_ap_if_pointing_at_the_builtin_stops_before_starting_the_ap(tmp_path, fake_bin):
+    # 名前が入れ替わったのに site.env が AP_IF=wlan1 のまま → 内蔵で AP を立てて工場網を壊さない。
+    proc = _main(tmp_path, fake_bin, route=HEALTHY_ROUTE, addr=HEALTHY_ADDR,
+                 ifaces=SWAPPED, ap_if="wlan1")
+    assert proc.returncode != 0
+    assert "AP_IF" in proc.stderr
+    assert "auto" in proc.stderr
+    assert _setup_calls(fake_bin) == 0
+
+
+def test_no_dongle_stops_before_starting_the_ap(tmp_path, fake_bin):
+    only_builtin = {k: v for k, v in NORMAL.items() if k != "wlan1"}
+    proc = _main(tmp_path, fake_bin, route=HEALTHY_ROUTE, addr=HEALTHY_ADDR,
+                 ifaces=only_builtin, ap_if="auto")
+    assert proc.returncode != 0
+    assert _setup_calls(fake_bin) == 0
+
+
+# --- ドングルの取り合い(2026-11-12 実機事故の再発防止) -----------------------
+
+# 疑似 nmcli。呼ばれた引数を calls.log に残し、保存済み接続は表(CONNS)から返す。
+#   一覧(-f TYPE,AUTOCONNECT,NAME)  : "type:auto:name"
+#   接続ごと(-g ... connection show NAME): interface-name と mode の2行
+def _conn_nmcli(tmp_path, fake_bin, conns, *, list_fails=False, show_fails=False):
+    calls = tmp_path / "calls.log"
+    table = tmp_path / "conns.txt"
+    table.write_text(
+        "".join(f"{t}|{a}|{n}|{i}|{m}\n" for t, a, n, i, m in conns), encoding="utf-8")
+    fake_bin("nmcli", textwrap.dedent(f"""\
+        echo "$*" >> "{calls}"
+        if [[ "$1" == connection && "$2" == modify ]]; then exit 0; fi
+        if [[ " $* " == *" -g "* ]]; then
+            {'exit 1' if show_fails else ''}
+            name="${{@: -1}}"
+            while IFS='|' read -r t a n i m; do
+                [ "$n" = "$name" ] && {{ echo "$i"; echo "$m"; }}
+            done < "{table}"
+            exit 0
+        fi
+        {'exit 1' if list_fails else ''}
+        while IFS='|' read -r t a n i m; do
+            n="${{n//:/\\\\:}}"; echo "$t:$a:$n"
+        done < "{table}"
+        """))
+    return calls
+
+
+def _check(tmp_path, ap_if="wlan1", extra=""):
+    f = _site(tmp_path)
+    log = tmp_path / "preflight.log"
+    env = dict(os.environ, AP_WIFI_LOG=str(log))
+    proc = run_bash(
+        f'{SOURCE}; site_env_load "{f}"; {extra} ap_check_wifi_conflicts {ap_if}',
+        env=env, check=False)
+    return proc, log
+
+
+AP = ("802-11-wireless", "yes", "presence-hub-ap", "wlan1", "ap")
+
+
+def test_assigned_ordinary_connection_is_warned_with_copyable_fix(tmp_path, fake_bin):
+    # (a) 事故そのもの: AP の無線に割り当てられた普通の接続
+    calls = _conn_nmcli(tmp_path, fake_bin, [
+        AP, ("802-11-wireless", "yes", "F660P-sDcS-G 1", "wlan1", "infrastructure")])
+    net = make_fake_net(tmp_path / "sysfs", NORMAL)
+    f = _site(tmp_path)
+    log = tmp_path / "preflight.log"
+    proc = run_bash(f'{SOURCE}; site_env_load "{f}"; ap_check_wifi_conflicts wlan1',
+                    env=dict(clean_env(net), AP_WIFI_LOG=str(log)), check=False)
+    assert proc.returncode == 0                      # フェーズは止めない
+    assert "Wi-Fi の注意" in proc.stderr
+    assert "F660P-sDcS-G 1" in proc.stderr
+    assert "再起動" in proc.stderr
+    assert "AP が上がら" in proc.stderr
+    assert 'nmcli connection modify "F660P-sDcS-G 1" connection.interface-name wlan0' in proc.stderr
+    assert "Wi-Fi の注意(50-ap)" in log.read_text(encoding="utf-8")
+    assert not [c for c in calls.read_text().splitlines() if c.startswith("connection modify")]
+
+
+def test_unassigned_autoconnect_ordinary_connection_is_warned(tmp_path, fake_bin):
+    # (b) 割り当てなし + autoconnect=yes の普通の接続。割り当てなし+no / AP モード / 有線は対象外。
+    _conn_nmcli(tmp_path, fake_bin, [
+        AP,
+        ("802-11-wireless", "yes", "floating", "", "infrastructure"),
+        ("802-11-wireless", "no", "manual-only", "", "infrastructure"),
+        ("802-11-wireless", "yes", "other-ap", "", "ap"),
+        ("802-11-wireless", "yes", "pinned-to-builtin", "wlan0", "infrastructure"),
+        ("802-3-ethernet", "yes", "Wired", "", ""),
+    ])
+    proc, _ = _check(tmp_path)
+    assert "「floating」" in proc.stderr
+    for ok in ("manual-only", "other-ap", "pinned-to-builtin", "Wired"):
+        assert ok not in proc.stderr
+
+
+def test_clean_machine_prints_no_warning_and_clears_old_log_block(tmp_path, fake_bin):
+    # (c) 問題なし。前回の注意ブロックはログから消え、他の内容は残る。
+    _conn_nmcli(tmp_path, fake_bin, [
+        AP, ("802-11-wireless", "yes", "factory", "wlan0", "infrastructure")])
+    log = tmp_path / "preflight.log"
+    log.write_text("keep me\n=== Wi-Fi の注意(50-ap) ===\nold\n=== /Wi-Fi の注意 ===\n",
+                   encoding="utf-8")
+    proc, _ = _check(tmp_path)
+    assert proc.returncode == 0
+    assert "Wi-Fi の注意" not in proc.stderr
+    assert "問題ありません" in proc.stdout
+    text = log.read_text(encoding="utf-8")
+    assert "keep me" in text
+    assert "Wi-Fi の注意" not in text
+    assert "old" not in text
+
+
+@pytest.mark.parametrize("kw", [{"list_fails": True}, {"show_fails": True}])
+def test_unreadable_nmcli_says_it_could_not_check(tmp_path, fake_bin, kw):
+    # (d) nmcli が読めない。黙って「問題なし」にしない。
+    _conn_nmcli(tmp_path, fake_bin,
+                [AP, ("802-11-wireless", "yes", "x", "wlan1", "infrastructure")], **kw)
+    proc, log = _check(tmp_path)
+    assert proc.returncode == 0
+    assert "点検できませんでした" in proc.stderr
+    assert "問題ありません" not in proc.stdout
+    assert "点検できませんでした" in log.read_text(encoding="utf-8")
+
+
+def test_name_with_colon_and_quote_stays_copyable(tmp_path, fake_bin):
+    _conn_nmcli(tmp_path, fake_bin, [
+        AP, ("802-11-wireless", "yes", 'a:b "c"', "wlan1", "infrastructure")])
+    proc, _ = _check(tmp_path)
+    assert 'nmcli connection modify "a:b \\"c\\"" connection.interface-name' in proc.stderr
+
+
+def test_ap_priority_args_and_check_never_modifies_other_connections(tmp_path, fake_bin):
+    calls = _conn_nmcli(tmp_path, fake_bin, [
+        AP, ("802-11-wireless", "yes", "F660P-sDcS-G 1", "wlan1", "infrastructure")])
+    f = _site(tmp_path)
+    run_bash(f'{SOURCE}; site_env_load "{f}"; ap_set_priority; ap_check_wifi_conflicts wlan1',
+             env=dict(os.environ, AP_WIFI_LOG=str(tmp_path / "l")), check=False)
+    modifies = [c for c in calls.read_text().splitlines() if c.startswith("connection modify")]
+    assert modifies == ["connection modify presence-hub-ap connection.autoconnect-priority 100"]
+
+
+@pytest.mark.parametrize("nm", [_OWN_AP_UP, _NOTHING_UP], ids=["skip-path", "build-path"])
+def test_main_sets_ap_priority_and_runs_the_check(tmp_path, fake_bin, nm):
+    # 既に動いている AP(skip)でも、作り直す経路でも、優先度が揃い点検が走る。
+    # 点検が AP 以外へ modify を呼ばないことも、呼ばれた引数で確かめる。
+    _main(tmp_path, fake_bin, route=HEALTHY_ROUTE, addr=HEALTHY_ADDR,
+          nmcli='echo "$*" >> "$FAKE_LOG"\n' + nm,
+          extra_env={"AP_WIFI_LOG": str(tmp_path / "pre.log")})
+    calls = fake_bin.log.read_text(encoding="utf-8").splitlines()
+    modifies = [c for c in calls if c.startswith("connection modify")]
+    assert "connection modify presence-hub-ap connection.autoconnect-priority 100" in modifies
+    assert all(m.startswith("connection modify presence-hub-ap ") for m in modifies)
+    assert any("connection show" in c for c in calls)

@@ -24,7 +24,7 @@ CREATE INDEX IF NOT EXISTS idx_pending_events_created_at
   ON pending_events(created_at_iso);
 """
 
-PRAGMAS = ["PRAGMA journal_mode = WAL", "PRAGMA synchronous = NORMAL"]
+PRAGMAS = ["PRAGMA journal_mode = WAL", "PRAGMA synchronous = FULL"]
 
 
 @dataclass
@@ -56,6 +56,7 @@ class BufferRepository:
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.path, isolation_level=None)
+        conn.execute("PRAGMA synchronous = FULL")
         conn.row_factory = sqlite3.Row
         try:
             yield conn
@@ -79,7 +80,10 @@ class BufferRepository:
 
     def mark_sent(self, event_id: str) -> None:
         with self._conn() as c:
-            c.execute("UPDATE pending_events SET status='sent' WHERE event_id=?", (event_id,))
+            c.execute(
+                "UPDATE pending_events SET status='sent' WHERE event_id=? AND status='pending'",
+                (event_id,),
+            )
 
     def mark_acked(self, event_id: str) -> None:
         with self._conn() as c:

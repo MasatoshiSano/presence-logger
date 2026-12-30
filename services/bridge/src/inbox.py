@@ -28,7 +28,7 @@ CREATE INDEX IF NOT EXISTS idx_inbox_status_retry ON inbox(status, next_retry_at
 CREATE INDEX IF NOT EXISTS idx_inbox_received_at ON inbox(received_at_iso);
 """
 
-PRAGMAS = ["PRAGMA journal_mode = WAL", "PRAGMA synchronous = NORMAL"]
+PRAGMAS = ["PRAGMA journal_mode = WAL", "PRAGMA synchronous = FULL"]
 
 
 @dataclass
@@ -66,6 +66,7 @@ class InboxRepository:
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.path, isolation_level=None)
+        conn.execute("PRAGMA synchronous = FULL")
         conn.row_factory = sqlite3.Row
         try:
             yield conn
@@ -170,28 +171,20 @@ class InboxRepository:
             return drop
 
     def ring_evict(self, *, max_rows: int) -> int:
-        deleted = 0
+        """Enforce the soft row limit by evicting only confirmed saves."""
         with self._conn() as c:
             current = c.execute("SELECT COUNT(*) FROM inbox").fetchone()[0]
             to_delete = max(0, current - max_rows)
-            for status in ("sent", "received"):
-                if to_delete == 0:
-                    break
-                cur = c.execute(
-                    """
-                    SELECT event_id FROM inbox
-                    WHERE status=?
-                    ORDER BY received_at_iso ASC
-                    LIMIT ?
-                    """,
-                    (status, to_delete),
-                )
-                ids = [r[0] for r in cur.fetchall()]
-                if ids:
-                    c.executemany("DELETE FROM inbox WHERE event_id=?", [(i,) for i in ids])
-                    deleted += len(ids)
-                    to_delete -= len(ids)
-        return deleted
+            rows = c.execute(
+                "SELECT event_id FROM inbox WHERE status='sent' "
+                "ORDER BY received_at_iso ASC LIMIT ?",
+                (to_delete,),
+            ).fetchall()
+            c.executemany(
+                "DELETE FROM inbox WHERE event_id=? AND status='sent'",
+                [(row[0],) for row in rows],
+            )
+            return len(rows)
 
     @staticmethod
     def _row_to_event(row: sqlite3.Row) -> InboxEvent:

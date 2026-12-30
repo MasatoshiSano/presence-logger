@@ -127,7 +127,7 @@ WIFI_PSK_HIMEREAP=...        # HIME-H-REAP の WiFi PSK（接続スクリプト�
 **2系統の読まれ方:**
 - **Oracle パスワード**: `docker-compose.yml` の `env_file: [/etc/presence-logger/secrets.env]`
   により bridge コンテナの環境変数になり、`profiles.yaml` の `${ORACLE_PASSWORD_*}` を展開。
-- **WiFi PSK**: コンテナではなく**接続スクリプト**（[`desktop/presence-tools/connect-hime-h-reap.sh`](../desktop/presence-tools/connect-hime-h-reap.sh)）が
+- **WiFi PSK**: コンテナではなく**接続スクリプト**（[`desktop/presence-tools/connect-factory-wifi.sh`](../desktop/presence-tools/connect-factory-wifi.sh)）が
   実行時に root で読み、`${WIFI_PSK_HIMEREAP}` を展開して `nmcli` に直接渡す（画面・履歴に出さない）。
   現地オペレーター用のデスクトップツール一式は [`desktop/`](../desktop/) を参照。
 

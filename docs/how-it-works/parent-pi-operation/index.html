@@ -322,7 +322,7 @@
       <div class="step"><h4>電源を入れる</h4><p>USB-C電源をつなぐだけ。OSが起動する。</p></div>
       <div class="step"><h4>4つのコンテナが自動起動</h4><p>systemd と Docker の自動再起動で、記録に必要な4つの部品が勝手に立ち上がる。</p><span class="cmd">docker ps で4つ Up になる</span></div>
       <div class="step"><h4>この時点では「工場未接続」</h4><p>電源ONだけでは工場網につながらない（安全のため自動接続しない）。まだOracleへはあげていないがOK。</p></div>
-      <div class="step"><h4>運用モードを選ぶ</h4><p>本番にするなら Desktop の「HIME-H-REAP 接続」を押す（⑤章）。これで工場とつながり記録開始。</p></div>
+      <div class="step"><h4>運用モードを選ぶ</h4><p>本番にするなら Desktop の「工場WiFiに接続」を押す（⑤章）。これで工場とつながり記録開始。</p></div>
     </div>
 
     <p class="lead reveal" style="margin-bottom:8px">自動で立ち上がる4つの部品（コンテナ）：</p>
@@ -387,7 +387,7 @@
         <div class="role">本番モード</div>
         <h3>工場 ＋ 子PiAP</h3>
         <p>記録の本番。<strong>wlan0=工場(Oracle) / wlan1=AP(子Pi)</strong>。インターネットは無し。</p>
-        <div class="real">Desktop「HIME-H-REAP 接続」アイコン</div>
+        <div class="real">Desktop「工場WiFiに接続」アイコン</div>
       </div>
       <div class="card c-blue"><span class="pin"></span>
         <span class="emoji">🛠️</span>
@@ -416,8 +416,8 @@
     <p class="lead reveal">ふだんはDesktopの2つのアイコンだけ。<strong>「接続」で始め、「切断」で止める。</strong></p>
 
     <div class="route stagger reveal">
-      <div class="route-row"><div class="say"><span class="q">記録を始めたい</span></div><div class="arrow">→</div><div class="go">Desktop <b>HIME-H-REAP 接続</b></div></div>
-      <div class="route-row"><div class="say"><span class="q">記録を止めたい</span></div><div class="arrow">→</div><div class="go">Desktop <b>HIME-H-REAP 切断</b></div></div>
+      <div class="route-row"><div class="say"><span class="q">記録を始めたい</span></div><div class="arrow">→</div><div class="go">Desktop <b>工場WiFiに接続</b></div></div>
+      <div class="route-row"><div class="say"><span class="q">記録を止めたい</span></div><div class="arrow">→</div><div class="go">Desktop <b>工場WiFiを切断</b></div></div>
       <div class="route-row"><div class="say"><span class="q">入った記録を見たい</span></div><div class="arrow">→</div><div class="go">Desktop <b>直近30件の記録</b></div></div>
     </div>
 

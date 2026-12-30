@@ -27,6 +27,10 @@ _yaml_bool() {
 }
 
 configs_render_profiles_yaml() {
+    local tables="${ORACLE_RECORD_TABLES:-}"
+    if [ -n "$tables" ] && [[ ! "$tables" =~ ^[A-Z][A-Z0-9_\$\#]{0,63}(,[A-Z][A-Z0-9_\$\#]{0,63})*$ ]]; then
+        echo 'ORACLE_RECORD_TABLES のテーブル名が不正です' >&2; return 1
+    fi
     cat <<EOF
 # 自動生成: scripts/bootstrap/40-configs.sh
 #   出所: ${SITE_ENV_PATH:-site.env} / ホスト: ${HUB_HOSTNAME:-?}
@@ -52,10 +56,11 @@ profiles:
       user: "$ORACLE_USER"
       password: "\${$ORACLE_PASSWORD_VAR}"
       table_name: "$ORACLE_TABLE"
+      record_tables: $(_yaml_list "$tables")
       upcmpflg: ${UPCMPFLG:-1}
 
 # 既定は drop。hold だと、工場網の外で拾ったイベントを溜め込んだ末に
-# 次の HIME-H-REAP 接続でまとめて流し込んでしまう。
+# 次の工場WiFi接続でまとめて流し込んでしまう。
 unknown_ssid_policy: "${UNKNOWN_SSID_POLICY:-drop}"
 EOF
 }
@@ -125,7 +130,7 @@ main() {
     install -d -m 0700 "$ETC_DIR/wallets"
 
     echo "==> profiles.yaml / device.yaml を生成"
-    configs_render_profiles_yaml | configs_install_file "$ETC_DIR/profiles.yaml" 0640
+    configs_render_profiles_yaml | configs_install_file "$ETC_DIR/profiles.yaml" 0640 || return 1
     configs_render_device_yaml   | configs_install_file "$ETC_DIR/device.yaml" 0644
 
     echo "==> bridge.yaml / detector.yaml を配置"
@@ -181,7 +186,11 @@ main() {
         # timesyncd と systemd unit。configs は上で書いたので install.sh は
         # copy_if_missing で上書きしない。
         echo "==> timesyncd / systemd unit を設定"
-        bash "$REPO_DIR/scripts/install.sh" >/dev/null || true
+        if [ -f "$REPO_DIR/.portable-role" ]; then
+            bash "$REPO_DIR/scripts/install.sh" >/dev/null || return 1
+        else
+            bash "$REPO_DIR/scripts/install.sh" >/dev/null || true
+        fi
     fi
     echo "✅ /etc/presence-logger を用意しました"
 }

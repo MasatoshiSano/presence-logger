@@ -1,6 +1,6 @@
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from services.bridge.src.circuit_breaker import CircuitBreaker
@@ -62,6 +62,22 @@ class Sender:
     def __init__(self, *, deps: SenderDeps):
         self._d = deps
 
+    def receive(self, event: InboxEvent) -> None:
+        """Replay the durable ACK after an ACK loss, without another MERGE."""
+        existing = self._d.inbox.get(event.event_id)
+        if existing is None:
+            self._d.inbox.insert_received(event)
+            return
+        fields = ('device_id', 'event_type', 'mk_date', 'monotonic_ns', 'wall_synced', 'score')
+        if existing.status == 'sent' and all(
+            getattr(existing, key) == getattr(event, key) for key in fields
+        ):
+            self._d.mqtt.publish_ack(
+                self._d.topic_ack, event_id=existing.event_id,
+                mk_date_committed=existing.mk_date_committed,
+                committed_at_iso=existing.sent_at_iso,
+            )
+
     def run_once(self, *, now: datetime) -> None:
         ssid = self._d.network.get_current_ssid()
         decision = self._d.resolver.resolve(ssid)
@@ -120,19 +136,20 @@ class Sender:
             sta_no3=sta["sta_no3"],
             t1_status=t1_status,
         )
+        completed_at = datetime.now(UTC)
         if merge_succeeded(result):
             self._d.inbox.mark_sent(
                 event.event_id,
                 mk_date_committed=mk_date,
                 profile_at_send=profile_name,
-                sent_at_iso=now.isoformat(),
+                sent_at_iso=completed_at.isoformat(),
             )
             self._d.breaker.record_success(profile_name, now=now)
             self._d.mqtt.publish_ack(
                 self._d.topic_ack,
                 event_id=event.event_id,
                 mk_date_committed=mk_date,
-                committed_at_iso=now.isoformat(timespec="milliseconds"),
+                committed_at_iso=completed_at.isoformat(timespec="milliseconds"),
             )
             _log.info(
                 "merge_committed",

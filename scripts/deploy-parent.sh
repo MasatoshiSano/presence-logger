@@ -72,8 +72,9 @@ parent_healthcheck() {
     warn "running でないサービスがある:"; comm -23 <(echo "$defined") <(echo "$running") | sed 's/^/    -/' >&2
     return 1
   fi
-  # mosquitto(1883) が応答するか
-  timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/1883' 2>/dev/null \
+  # ブローカー内部で購読確認。AP限定公開/非公開の構成にも対応する。
+  timeout 5 docker compose exec -T mosquitto \
+    mosquitto_sub -h 127.0.0.1 -p 1883 -t 'presence/healthcheck/#' -E 2>/dev/null \
     || { warn "mosquitto :1883 が応答しない"; return 1; }
   ok "親サービス健全"
 }

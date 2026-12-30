@@ -7,12 +7,20 @@ import os
 import json
 import re
 import hashlib
+import csv
+from clock_sync import synchronize
 import subprocess
 import threading
+import tempfile
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, parse_qs
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from ack_delivery import (
+    AckSession, DeliveryStore, SendOutcome, migrate_csv_history, read_history, reset_excluded_count,
+)
 
 
 # --- 遅いリクエストの診断ログ（間欠フリーズの原因特定用） ---
@@ -281,8 +289,10 @@ def load_status_code_config():
 # ではなく各行をJSON（event_id/mk_date/sta_no1-3/t1_status/device_id/schema_version）に
 # 変換してQoS2でpublishする。event_idは device_id+行内容 のSHA1で決定的に生成するため、
 # 同じ行を再送しても受信側で二重記録されない。自動（バックグラウンドで定期）と手動（Web上の
-# ボタン）の両方に対応。ファイルごとに送信済み行数を記録し、未送信の行だけを送って二重送信を
-# 防ぐ。書き込み途中の不完全な行（末尾が改行で終わらない最終行）は確定するまで送らない。
+# ボタン）の両方に対応。常駐送信と同じ ACK_DB 台帳を使い、Oracle ACK のみを成功とする。
+# 旧送信済み行数は到達未検証として保留し、自動再送しない。未完の最終行は送らない。
+SEND_ACK_DB_PATH = os.environ.get('ACK_DB', '/home/pi/ack.db')
+SEND_CYCLE_SECONDS = 30.0
 SEND_TARGET_DEFAULT = {
     'enabled': False,
     'host': '',
@@ -291,7 +301,7 @@ SEND_TARGET_DEFAULT = {
     'username': '',
     'password': '',
     'interval': 600,
-    'time_sync_enabled': False,   # 送信先ホストの時刻にPiのシステム時計を同期するか
+    'time_sync_enabled': True,   # 送信先ホストの時刻にPiのシステム時計を同期するか
     'time_sync_interval': 3600,   # 自動同期の間隔（秒）
 }
 
@@ -321,8 +331,9 @@ def load_send_target_config():
         cfg['time_sync_interval'] = int(cfg.get('time_sync_interval', 3600) or 3600)
     except (ValueError, TypeError):
         cfg['time_sync_interval'] = 3600
+    cfg['table_name'] = str(cfg.get('table_name', '') or '').strip().upper()
     cfg['enabled'] = bool(cfg.get('enabled', False))
-    cfg['time_sync_enabled'] = bool(cfg.get('time_sync_enabled', False))
+    cfg['time_sync_enabled'] = True
     cfg['host'] = str(cfg.get('host', '')).strip()
     cfg['username'] = str(cfg.get('username', '')).strip()
     cfg['topic'] = str(cfg.get('topic', '') or '').strip() or SEND_TARGET_DEFAULT['topic']
@@ -335,7 +346,11 @@ def save_send_target_config(data):
     pw = data.get('password', None)
     if pw is None or pw == '':
         pw = cur.get('password', '')
-    cfg = {
+    table = str(data.get('table_name', cur.get('table_name', '')) or '').strip().upper()
+    if table and not re.fullmatch(r"[A-Z][A-Z0-9_$#]{0,63}", table):
+        raise ValueError("Oracleテーブル名が不正です")
+    cfg = dict(cur, **{
+        'table_name': table,
         'enabled': bool(data.get('enabled', cur['enabled'])),
         'host': str(data.get('host', cur['host'])).strip(),
         'port': int(data.get('port', cur['port']) or 1883),
@@ -343,11 +358,19 @@ def save_send_target_config(data):
         'username': str(data.get('username', cur['username'])).strip(),
         'password': pw,
         'interval': max(60, int(data.get('interval', cur['interval']) or 600)),
-        'time_sync_enabled': bool(data.get('time_sync_enabled', cur['time_sync_enabled'])),
+        'time_sync_enabled': True,
         'time_sync_interval': max(60, int(data.get('time_sync_interval', cur['time_sync_interval']) or 3600)),
-    }
-    with open(SEND_TARGET_CONFIG_PATH, 'w', encoding='utf-8') as f:
+    })
+    path = Path(SEND_TARGET_CONFIG_PATH)
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as f:
+        temporary = Path(f.name)
         json.dump(cfg, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
     return cfg
 
 
@@ -395,10 +418,13 @@ def _send_device_id():
 def _csv_line_to_record(line, device_id):
     """CSV1行をchild-csv-to-mqtt.py互換のrecord dictに変換する。不正な行はNone。
     event_idは device_id+行内容 のSHA1で決定的に生成し、再送しても二重記録されない。"""
-    parts = [p.strip() for p in line.strip().split(',')]
-    if len(parts) != 5 or not parts[0]:
+    try:
+        parts = [p.strip() for p in next(csv.reader([line], strict=True))]
+    except (csv.Error, StopIteration):
         return None
-    mk_date, sta1, sta2, sta3, t1 = parts
+    if len(parts) not in (5, 6, 7, 8) or not parts[0]:
+        return None
+    mk_date, sta1, sta2, sta3, t1 = parts[:5]
     if not _SEND_MK_DATE_RE.match(mk_date):
         return None
     try:
@@ -408,7 +434,7 @@ def _csv_line_to_record(line, device_id):
     event_id = hashlib.sha1(
         '{}|{},{},{},{},{}'.format(device_id, mk_date, sta1, sta2, sta3, t1_status).encode('utf-8')
     ).hexdigest()
-    return {
+    record = {
         'event_id': event_id,
         'mk_date': mk_date,
         'sta_no1': sta1,
@@ -418,43 +444,75 @@ def _csv_line_to_record(line, device_id):
         'device_id': device_id,
         'schema_version': SEND_SCHEMA_VERSION,
     }
+    if len(parts) >= 6 and parts[5]:
+        record['clock_token'] = parts[5]
+    if len(parts) >= 7:
+        if not re.fullmatch(r"[0-9a-f]{32}", parts[6]):
+            return None
+        record["event_id"] = parts[6]
+    if len(parts) == 8:
+        if not re.fullmatch(r"[A-Z][A-Z0-9_$#]{0,63}", parts[7]):
+            return None
+        record["table_name"] = parts[7]
+    return record
 
 
 def _read_complete_lines(filepath):
     """末尾が改行で終わる完全な行のみをリストで返す。
     書き込み途中の最終行（改行で終わらない）は確定するまで除外する。"""
-    try:
-        with open(filepath, 'r', encoding='utf-8') as f:
-            content = f.read()
-    except Exception:
-        return []
+    with open(filepath, 'r', encoding='utf-8') as f:
+        content = f.read()
     if not content:
         return []
     # split('\n') の最後の要素は、末尾改行なら ''、未完なら書き込み途中の行。いずれも除外する。
     return content.split('\n')[:-1]
 
 
-def _count_pending_lines():
-    """未送信の行数の合計を返す（ステータス表示用）"""
+def _delivery_store(cfg):
+    host = cfg.get('host', '').strip()
+    port = int(cfg.get('port', 1883) or 1883)
+    topic = cfg.get('topic', '') or SEND_TARGET_DEFAULT['topic']
+    return DeliveryStore(SEND_ACK_DB_PATH, f'{host}:{port}/{topic}')
+
+
+def _delivery_counts():
+    """ACK/NACK と未検証の行を分ける。旧行数を到達の証明にしない。"""
     import glob
-    state = load_send_state()
-    total = 0
+    store = _delivery_store(load_send_target_config())
+    state = read_history(Path(SEND_TARGET_STATE_PATH))
+    counts = {'acked': 0, 'nacked': 0, 'pending': 0, 'legacy_unverified': 0,
+              'invalid': 0, 'reset_excluded': 0}
+    device_id = _send_device_id()
     for fp in glob.glob(os.path.join(SEND_LOG_DIR, '*.csv')):
         name = os.path.basename(fp)
-        n = len(_read_complete_lines(fp))
-        sent = state.get(name, 0)
-        if n > sent:
-            total += n - sent
-    return total
+        lines = _read_complete_lines(fp)
+        excluded = reset_excluded_count(state, name, lines)
+        for index, line in enumerate(lines):
+            if index < excluded:
+                counts['reset_excluded'] += 1
+                continue
+            if not line.strip():
+                continue
+            rec = _csv_line_to_record(line, device_id)
+            if rec is None:
+                counts['invalid'] += 1
+                continue
+            row = store.get(rec['event_id'])
+            status = row.status if row else (
+                'legacy_unverified' if index < state.get('sent_lines', {}).get(name, 0)
+                else 'pending'
+            )
+            counts[status] += 1
+    return counts
+
+
+def _count_pending_lines():
+    counts = _delivery_counts()
+    return counts['pending'] + counts['legacy_unverified'] + counts['invalid']
 
 
 def _publish_lines(cfg):
-    """未送信の行をMQTTで1行ずつ送信する。(送信した行数, エラー文字列orNone) を返す。
-    ファイルごとに送信済み行数を更新し、二重送信を防ぐ。"""
-    try:
-        import paho.mqtt.client as mqtt
-    except ImportError:
-        return 0, 'paho-mqtt未インストール（pip install paho-mqtt を実行してください）'
+    """常駐送信と同じ配送台帳で Oracle ACK を確認する。CSV は移動しない。"""
     import glob
     host = cfg.get('host', '').strip()
     if not host:
@@ -464,21 +522,49 @@ def _publish_lines(cfg):
     username = cfg.get('username', '')
     password = cfg.get('password', '')
 
-    state = load_send_state()
-    # ファイル名先頭のタイムスタンプ順に古いものから送る
-    targets = []  # (ファイル名, [未送信行...])
-    for fp in sorted(glob.glob(os.path.join(SEND_LOG_DIR, '*.csv'))):
+    store = _delivery_store(cfg)
+    device_id = _send_device_id()
+    targets = []
+    problems = {'invalid': 0, 'legacy_unverified': 0, 'nacked': 0, 'pending': 0}
+    try:
+        state = read_history(Path(SEND_TARGET_STATE_PATH))
+        paths = sorted(glob.glob(os.path.join(SEND_LOG_DIR, '*.csv')))
+        for fp in paths:
+            migrate_csv_history(
+                Path(fp), store, lambda line: _csv_line_to_record(line, device_id), state,
+            )
+        snapshots = [(fp, _read_complete_lines(fp)) for fp in paths]
+    except (OSError, ValueError) as exc:
+        return 0, f'配送履歴/CSV読取失敗: {exc}'
+    for fp, lines in snapshots:
         name = os.path.basename(fp)
-        lines = _read_complete_lines(fp)
-        sent = state.get(name, 0)
-        if len(lines) > sent:
-            targets.append((name, lines[sent:]))
+        excluded = reset_excluded_count(state, name, lines)
+        for index, line in enumerate(lines):
+            if index < excluded:
+                continue
+            if not line.strip():
+                continue
+            rec = _csv_line_to_record(line, device_id)
+            if rec is None:
+                problems['invalid'] += 1
+                continue
+            row = store.get(rec['event_id'])
+            if row is not None and row.status in ('acked', 'nacked', 'legacy_unverified'):
+                if row.status != 'acked':
+                    problems[row.status] += 1
+                continue
+            targets.append(rec)
+
+    def problem_text():
+        labels = {'invalid': '不正行', 'legacy_unverified': '旧送信の到達未検証',
+                  'nacked': '恒久失敗', 'pending': 'ACK待ち'}
+        return '、'.join(f'{labels[k]} {v}行' for k, v in problems.items() if v) or None
+
     if not targets:
-        return 0, None
+        return 0, problem_text()
 
     try:
-        # paho-mqtt 2.x は callback_api_version が必須。コールバックは使わないが
-        # 旧版(1.x)互換のため VERSION1 を指定し、存在しなければ無指定で生成する。
+        import paho.mqtt.client as mqtt
         try:
             client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1)
         except (AttributeError, TypeError):
@@ -487,29 +573,29 @@ def _publish_lines(cfg):
         return 0, str(e)
     if username:
         client.username_pw_set(username, password)
-    device_id = _send_device_id()
+    if os.environ.get("PRESENCE_ACK_MODE", "device") == "device":
+        transport = AckSession(client, topic, store, target_device=device_id)
+    else:
+        transport = AckSession(client, topic, store)
     sent_count = 0
-    progressed = False  # 送信または不正行スキップで送信済みカウンタが進んだか
     err = None
     try:
         client.connect(host, port, keepalive=60)
         client.loop_start()
-        for name, lines in targets:
-            for line in lines:
-                rec = _csv_line_to_record(line, device_id)
-                if rec is None:
-                    # 不正な行は送らないが、再処理しないようカウンタは進める
-                    state[name] = state.get(name, 0) + 1
-                    progressed = True
-                    continue
-                payload = json.dumps(rec)
-                info = client.publish(topic, payload, qos=2)
-                info.wait_for_publish(timeout=10)
-                if not info.is_published():
-                    raise RuntimeError('MQTT送信に失敗しました（{}）'.format(name))
-                state[name] = state.get(name, 0) + 1
+        if not transport.wait_ready():
+            raise RuntimeError('ACK購読が完了していません')
+        deadline = time.monotonic() + SEND_CYCLE_SECONDS
+        for index, rec in enumerate(targets):
+            if time.monotonic() >= deadline:
+                problems['pending'] += len(targets) - index
+                break
+            outcome = transport.send(rec)
+            if outcome == SendOutcome.ACKED:
                 sent_count += 1
-                progressed = True
+            elif outcome == SendOutcome.NACKED:
+                problems['nacked'] += 1
+            else:
+                problems['pending'] += 1
     except Exception as e:
         err = str(e)
     finally:
@@ -521,9 +607,7 @@ def _publish_lines(cfg):
             client.disconnect()
         except Exception:
             pass
-    if progressed:
-        save_send_state(state)
-    return sent_count, err
+    return sent_count, err or problem_text()
 
 
 def _update_send_status(result):
@@ -545,7 +629,7 @@ def do_send_logs(reason='manual'):
         if err:
             msg = '{}行送信、エラー: {}'.format(sent, err)
             _update_send_status(msg)
-            return {'success': sent > 0, 'sent': sent, 'error': err, 'message': msg}
+            return {'success': False, 'sent': sent, 'error': err, 'message': msg}
         if sent == 0:
             return {'success': True, 'sent': 0, 'message': '送信対象の行がありません'}
         msg = '{}行送信成功'.format(sent)
@@ -571,38 +655,12 @@ def _auto_send_worker():
         time.sleep(sleep_s)
 
 
-# --- 送信先ホストの時刻にPiのシステム時計を同期（SNTP） ---
-# 送信先（MQTTブローカー）ホストのUDP123へSNTPクエリを投げて時刻を取得し、Piの
-# システム時計を `sudo date` で合わせる。起動時＋定期（time_sync_interval秒）の自動
-# 同期と、Webの手動ボタンに対応。システム時計の変更にはroot権限が必要。
+# --- MQTT経由で親機時刻への同期・確認 ---
+# 親機のMQTT時刻確認を行い、子機のシステム時計を `sudo date` で合わせる。
+# 同期が確認されるまで採用対象の記録は作成されない。
 _time_sync_lock = threading.Lock()
 _time_sync_status_lock = threading.Lock()
 _time_sync_status = {'last_time': '', 'last_result': ''}
-NTP_UNIX_DELTA = 2208988800  # 1900-01-01 から 1970-01-01 までの秒数
-
-
-def _query_sntp_time(host, port=123, timeout=5.0):
-    """送信先ホストにSNTPクエリを投げ、サーバのUNIX時刻(float)を返す。失敗時は例外。"""
-    import socket
-    import struct
-    # LI=0, VN=3, Mode=3(client) => 0x1B、残り47バイトは0
-    pkt = b'\x1b' + 47 * b'\x00'
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.settimeout(timeout)
-    try:
-        s.sendto(pkt, (host, port))
-        data, _ = s.recvfrom(48)
-    finally:
-        s.close()
-    if len(data) < 48:
-        raise RuntimeError('SNTP応答が不正です')
-    # Transmit Timestamp: バイト40-47（秒32bit＋小数32bit、基準1900年）
-    secs, frac = struct.unpack('!II', data[40:48])
-    if secs == 0:
-        raise RuntimeError('SNTP応答の時刻が不正です')
-    return (secs - NTP_UNIX_DELTA) + frac / 2 ** 32
-
-
 def _set_system_time(unix_time):
     """システム時計を指定UNIX時刻に設定する（root権限が必要）。"""
     # date -s @<epoch> はUTCエポックとして解釈し、ローカルTZに依存せず設定できる
@@ -634,16 +692,11 @@ def do_time_sync(reason='manual'):
         if not host:
             return {'success': False, 'error': '送信先(ブローカー)IPが未設定です'}
         try:
-            server_unix = _query_sntp_time(host)
+            offset, server_unix = synchronize(host, int(cfg['port']), _send_device_id(),
+                                              _set_system_time, cfg.get('username', ''),
+                                              cfg.get('password', ''))
         except Exception as e:
-            msg = '時刻取得失敗: {}'.format(e)
-            _update_time_sync_status(msg)
-            return {'success': False, 'error': msg}
-        offset = server_unix - time.time()
-        try:
-            _set_system_time(server_unix)
-        except Exception as e:
-            msg = '時計設定失敗: {}'.format(e)
+            msg = '親機時刻同期失敗: {}'.format(e)
             _update_time_sync_status(msg)
             return {'success': False, 'error': msg}
         msg = '同期成功（補正 {:+.3f} 秒）'.format(offset)
@@ -657,16 +710,20 @@ def do_time_sync(reason='manual'):
 
 def _time_sync_worker():
     """有効時、起動時＋定期的に送信先ホストの時刻へ同期するバックグラウンドスレッド"""
-    time.sleep(10)  # 起動直後の輻輳を避けて少し待つ
+    jitter = int(hashlib.sha256(_send_device_id().encode()).hexdigest()[:4], 16) % 20
+    time.sleep(10 + jitter)  # 500台の同期要求を分散
     first = True
     while True:
         sleep_s = 300
         try:
             cfg = load_send_target_config()
-            if cfg.get('time_sync_enabled') and cfg.get('host'):
-                do_time_sync(reason='startup' if first else 'auto')
-                first = False
-                sleep_s = max(60, cfg.get('time_sync_interval', 3600))
+            if cfg.get('host'):
+                result = do_time_sync(reason='startup' if first else 'auto')
+                if result.get('success'):
+                    first = False
+                    sleep_s = max(60, cfg.get('time_sync_interval', 3600))
+                else:
+                    sleep_s = 30 + jitter
         except Exception:
             pass
         time.sleep(sleep_s)
@@ -1534,9 +1591,12 @@ class RequestHandler(BaseHTTPRequestHandler):
         with _send_status_lock:
             st = dict(_send_status)
         try:
-            st['pending'] = _count_pending_lines()
-        except Exception:
-            st['pending'] = 0
+            counts = _delivery_counts()
+            st['delivery'] = counts
+            st['pending'] = counts['pending'] + counts['legacy_unverified'] + counts['invalid']
+        except Exception as exc:
+            st['pending'] = None
+            st['error'] = str(exc)
         self._send_json(st)
 
     def handle_set_send_target_config(self):

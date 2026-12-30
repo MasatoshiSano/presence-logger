@@ -20,6 +20,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 
+from pipeline_monitor.hidden import (
+    HiddenLoader,
+    filter_inbox_view,
+    filter_msgs,
+    hidden_note,
+)
+from pipeline_monitor.hidden_writer import HiddenManager
+from pipeline_monitor.hide_dialog import HideDialog, build_items
 from pipeline_monitor.inbox_reader import RecordInboxReader
 from pipeline_monitor.linker import annotate_stages
 from pipeline_monitor.mqtt_tail import MqttTail, collapse_heartbeats
@@ -40,6 +48,10 @@ class Deps:
     password_getter: Callable[[], str]
     ssid_getter: Callable[[], str]
     expected_ssid: str
+    # フリート監視で外した子を除く。None なら何も隠さない(従来どおり)。
+    hidden_loader: HiddenLoader | None = None
+    # [h] の「表示から外す/戻す」。None なら [h] は何もしない。
+    hidden_manager: HiddenManager | None = None
 
 
 def _safe(fn, default):
@@ -74,7 +86,7 @@ def _draw_pane(parent, height, width, y, x, fn, *args):
             pass
 
 
-def _draw_children(win, inbox_view, inbox_err, msgs, now):
+def _draw_children(win, inbox_view, inbox_err, msgs, now, hidden=frozenset(), hidden_warn=None):
     win.erase()
     win.box()
     _addstr(win, 0, 2, " ①子Pi別 受信 ", curses.A_BOLD)
@@ -86,12 +98,20 @@ def _draw_children(win, inbox_view, inbox_err, msgs, now):
         start = 2
     else:
         start = 1
+    if hidden_warn:
+        _addstr(win, start, 2, f"⚠ {hidden_warn}")
+        start += 1
     _addstr(win, start, 2, f"{'device':<12}{'rec':>4} {'状態':<8}{'hb':>6} 最新mk")
     for i, s in enumerate(stats, start=start + 1):
         badge = {"online": "🟢", "offline": "🔴", "stale": "🟡"}.get(s.state, "⚪")
         hb = f"{int(s.last_heartbeat_age)}s" if s.last_heartbeat_age is not None else "-"
         mk = s.last_record_mk_date or "-"
         _addstr(win, i, 2, f"{s.device_id:<12}{s.record_count:>4} {badge}{s.state:<7}{hb:>6} {mk}")
+    # 隠した子がいること自体を必ず見せる(見えない=届いていない、と誤読させない)。
+    note = hidden_note(hidden)
+    if note:
+        h, _ = win.getmaxyx()
+        _addstr(win, h - 2, 2, note)
     win.noutrefresh()
 
 
@@ -109,7 +129,7 @@ def _draw_mqtt(win, msgs):
     win.noutrefresh()
 
 
-def _draw_inbox(win, view, err, msgs):
+def _draw_inbox(win, view, err, msgs, hidden=frozenset()):
     win.erase()
     win.box()
     _addstr(win, 0, 2, " ③MQTT→Oracle (record_inbox) ", curses.A_BOLD)
@@ -118,9 +138,11 @@ def _draw_inbox(win, view, err, msgs):
         win.noutrefresh()
         return
     linked = annotate_stages(view.rows, {m.event_id for m in msgs if m.event_id})
+    # 件数は DB 全体の値。隠した子の分も含むので、行と数字の食い違いを説明する。
+    incl = "(非表示の子の分を含む)" if hidden else ""
     _addstr(win, 1, 2,
             f"received(滞留)={view.received}  sent={view.sent}  "
-            f"failed(諦め)={view.failed}  合計={view.total}",
+            f"failed(諦め)={view.failed}  合計={view.total}{incl}",
             curses.A_BOLD)
     h, _ = win.getmaxyx()
     for i, lk in enumerate(linked[: h - 3], start=2):
@@ -129,6 +151,23 @@ def _draw_inbox(win, view, err, msgs):
         _addstr(win, i, 2,
                 f"{(r.device_id or '?'):<8} {r.event_id[:10]:<10} {lk.stage:<18} "
                 f"r{r.retry_count}{err_s}")
+    win.noutrefresh()
+
+
+def _draw_hide_dialog(stdscr, dialog):
+    """[h] の対話画面を画面中央に重ねて描く(例外は呼び出し側の _draw_pane が受ける)。"""
+    h, w = stdscr.getmaxyx()
+    lines = dialog.lines()
+    height = min(h - 2, len(lines) + 2)
+    width = max(20, w - 4)
+    if height < 3 or w < 24:
+        return
+    win = stdscr.derwin(height, width, max(1, (h - height) // 2), 2)
+    win.erase()
+    win.box()
+    _addstr(win, 0, 2, " 表示から外す ", curses.A_BOLD)
+    for i, ln in enumerate(lines[: height - 2], start=1):
+        _addstr(win, i, 2, ln)
     win.noutrefresh()
 
 
@@ -192,6 +231,7 @@ def run(stdscr, deps: Deps) -> None:
         "inbox_view": None, "inbox_err": None,
         "verified": {},                 # event_id -> True(確認済)/False(不一致)
         "ssid": "(取得中)",
+        "hidden_ids": set(), "hidden_warn": None,
     }
     stop_event = threading.Event()
     oracle_now = threading.Event()      # [r] 押下で verified キャッシュを全消去→再検証
@@ -209,6 +249,14 @@ def run(stdscr, deps: Deps) -> None:
         while not stop_event.is_set():
             inbox_view, inbox_err = _safe(lambda: deps.inbox.read(limit=INBOX_LIMIT), None)
             ssid, _ = _safe(deps.ssid_getter, "(不明)")
+            # 非表示リストの読み直しも worker 側(描画ループはファイルを読まない)。
+            # 読めないときは何も隠さない(fail-open)。
+            if deps.hidden_loader is not None:
+                (h_ids, h_warn), h_err = _safe(deps.hidden_loader.poll, (set(), None))
+                if h_err:
+                    h_ids, h_warn = set(), "非表示リストの確認に失敗。何も隠していません"
+                with lock:
+                    state["hidden_ids"], state["hidden_warn"] = h_ids, h_warn
             with lock:
                 state["inbox_view"], state["inbox_err"] = inbox_view, inbox_err
                 state["ssid"] = ssid
@@ -238,6 +286,7 @@ def run(stdscr, deps: Deps) -> None:
     worker_thread = threading.Thread(target=worker, daemon=True)
     worker_thread.start()
 
+    dialog: HideDialog | None = None
     try:
         while True:
             now = time.time()
@@ -247,29 +296,57 @@ def run(stdscr, deps: Deps) -> None:
                 inbox_err = state["inbox_err"]
                 verified = dict(state["verified"])
                 ssid = state["ssid"]
+                hidden = set(state["hidden_ids"])
+                hidden_warn = state["hidden_warn"]
+            # ①②③④すべてへ同じ除外を適用する。件数(total等)は DB 全体のまま。
+            inbox_view = filter_inbox_view(inbox_view, hidden)
+            msgs = filter_msgs(msgs, hidden)
             h, w = stdscr.getmaxyx()
             mid_y, mid_x = h // 2, w // 2
             stdscr.erase()
             _addstr(stdscr, 0, 0,
-                    " presence パイプライン監視  [r]再検証 [q]終了 ", curses.A_REVERSE)
+                    " presence パイプライン監視  [r]再検証 [h]表示から外す/戻す [q]終了 ",
+                    curses.A_REVERSE)
             # 端末が小さすぎて4分割できないときは、落とさず一言だけ出す。
             if mid_y - 1 < 3 or h - mid_y - 1 < 3 or mid_x < 12 or w - mid_x < 12:
                 _addstr(stdscr, 2, 0, "端末が小さすぎます。ウィンドウを広げてください。")
             else:
                 # 各ペインを独立に描画。1ペインの例外は他ペインへ波及させない（§7）。
                 _draw_pane(stdscr, mid_y - 1, mid_x, 1, 0,
-                           _draw_children, inbox_view, inbox_err, msgs, now)
+                           _draw_children, inbox_view, inbox_err, msgs, now,
+                           hidden, hidden_warn)
                 _draw_pane(stdscr, mid_y - 1, w - mid_x, 1, mid_x,
                            _draw_mqtt, msgs)
                 _draw_pane(stdscr, h - mid_y - 1, mid_x, mid_y, 0,
-                           _draw_inbox, inbox_view, inbox_err, msgs)
+                           _draw_inbox, inbox_view, inbox_err, msgs, hidden)
                 _draw_pane(stdscr, h - mid_y - 1, w - mid_x, mid_y, mid_x,
                            _draw_uploaded, inbox_view, inbox_err, verified, ssid,
                            deps.expected_ssid)
+            if dialog is not None:
+                try:
+                    _draw_hide_dialog(stdscr, dialog)
+                except curses.error:
+                    pass
             stdscr.noutrefresh()
             curses.doupdate()
 
             ch = stdscr.getch()
+            if dialog is not None:
+                # 対話中のキーは対話だけが受ける([q] でも全体は終わらない)。
+                if ch != -1:
+                    dialog.handle_key(ch)
+                    if dialog.closed:
+                        dialog = None
+                time.sleep(0.05)
+                continue
+            if ch in (ord("h"), ord("H")) and deps.hidden_manager is not None:
+                # 受信記録(隠す前の全体)の子 + 外し済みの子。名簿は開いた瞬間に1回だけ読む。
+                with lock:
+                    devices = list(state["inbox_view"].devices) if state["inbox_view"] else []
+                    ids = set(state["hidden_ids"])
+                dialog = HideDialog(deps.hidden_manager,
+                                    build_items(devices, ids, deps.hidden_manager))
+                continue
             if ch in (ord("q"), ord("Q")):
                 break
             if ch in (ord("r"), ord("R")):

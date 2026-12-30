@@ -10,7 +10,7 @@
 set -uo pipefail
 
 GUI_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-NEED_MB="${PACK_NEED_MB:-500}"   # キット実測 286MB + 余裕
+NEED_MB="${PACK_NEED_MB:-1800}"   # キット実測 約1.2GB(オフライン部品込み) + 余裕
 
 say() { printf '%s\n' "$*"; }
 die() { printf '%s\n' "$*" >&2; return 1; }
@@ -97,10 +97,13 @@ main() {
     else
         say "  ドライバ     : 見つかりません（新機は起動時にネットから取得します）"
     fi
-    say "  中身         : リポジトリ / ドライバ源 / コンテナ3本 / 工場WiFiのPSK"
+    say "  中身         : リポジトリ / ドライバ源 / コンテナ3本 / 工場WiFiのPSK / ネット無しで導入するための部品一式"
     say "  載せないもの : 子の一覧・Oracleパスワード・APパスワード・機体固有値"
     say
     say "⚠ 出来た USB は鍵と同じ扱いにしてください（工場WiFi のパスワードが入ります）"
+    say
+    say "⏱ 作成には 10〜20 分かかります（ネットから約1GBの部品を取得します）。"
+    say "   インターネットにつながっていることを確認してください。途中で閉じないでください。"
     say
     local yn
     read -r -p "この USB に書き込みますか？ [y/N]: " yn
@@ -121,6 +124,7 @@ main() {
         du -sh "$kit" 2>/dev/null | awk '{printf "  合計       : %s\n", $1}'
         du -sh "$kit/.kit/driver" 2>/dev/null | awk '{printf "  ドライバ   : %s\n", $1}'
         du -sh "$kit/.kit/docker-images" 2>/dev/null | awk '{printf "  イメージ   : %s\n", $1}'
+        du -sh "$kit/.kit/offline" 2>/dev/null | awk '{printf "  ネット無し部品: %s\n", $1}'
         if [ -s "$kit/.kit/secrets.env.template" ]; then
             say "  工場WiFi   : 載っています"
         else

@@ -2,7 +2,7 @@
 # 20-base-packages.sh — docker・python3-yaml・ビルド環境・venv・ホスト名・SSH鍵。
 #
 # python3-yaml は「システムの python3」に要る。install.sh /
-# connect-hime-h-reap.sh / show-recent-records.sh / pipeline_monitor は
+# connect-factory-wifi.sh / show-recent-records.sh / pipeline_monitor は
 # いずれも venv ではなくシステム側の python3 で yaml を読む。
 #
 # docker グループへの追加もこの場で行う。ただし残りのフェーズは root で

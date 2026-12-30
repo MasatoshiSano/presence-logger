@@ -24,17 +24,13 @@ class MergeResult:
     error_message: str
 
 
-def merge_succeeded(result: Any) -> bool:
-    """True when a merge result means "the row is in Oracle".
+def merge_succeeded(result: MergeResult) -> bool:
+    """Both drivers report transport errors without an ORA number.
 
-    Success is the absence of both an ORA code and an error message. The
-    success value of `error_message` is "" (both python-oracledb and the JDBC
-    sidecar's `error_message=` line produce it), never None, so a blank
-    message counts as no message. A result with no ORA code but a message is a
-    transport/unknown failure (e.g. "jdbc-proxy unreachable") and is NOT
-    success. rows_affected plays no part: 0 means MERGE matched an existing row.
+    Zero affected rows is a valid committed, idempotent MERGE. An empty error
+    string (the real drivers) and None (legacy collaborators) both mean no error.
     """
-    return result.ora_code is None and not (result.error_message or "").strip()
+    return result.ora_code is None and not result.error_message
 
 
 def _extract_ora_code(e: oracledb.DatabaseError) -> tuple[int | None, str]:
@@ -84,9 +80,9 @@ def build_merge_statement(*, table_name: str, include_upcmpflg: bool = False) ->
         f"MERGE INTO {table_name} t\n"  # noqa: S608
         f"{using_clause}\n"
         "ON (t.MK_DATE = s.MK_DATE\n"
-        "    AND t.STA_NO1 = s.STA_NO1\n"
-        "    AND t.STA_NO2 = s.STA_NO2\n"
-        "    AND t.STA_NO3 = s.STA_NO3\n"
+        "    AND (t.STA_NO1 = s.STA_NO1 OR (t.STA_NO1 IS NULL AND s.STA_NO1 IS NULL))\n"
+        "    AND (t.STA_NO2 = s.STA_NO2 OR (t.STA_NO2 IS NULL AND s.STA_NO2 IS NULL))\n"
+        "    AND (t.STA_NO3 = s.STA_NO3 OR (t.STA_NO3 IS NULL AND s.STA_NO3 IS NULL))\n"
         "    AND t.T1_STATUS = s.T1_STATUS)\n"
         "WHEN NOT MATCHED THEN\n"
         f"  {insert_cols}\n"

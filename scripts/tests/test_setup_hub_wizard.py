@@ -82,17 +82,18 @@ ORIGIN_PACK = textwrap.dedent("""\
     ORIGIN_PARENT_STA_NO3=994
     """)
 
-# ホスト名のあと。工場SSIDは Enter、固定IPは手入力、残りはコピー元。
-_AFTER_SSID = [
+# 最初の「準備できたら Enter」。止まるのはここ1回だけ。
+_READY = [""]
+
+# PC番号のあと。固定IPは手入力、ゲートウェイ・DNS・工場のWi-Fi名はコピー元の値で Enter、
+# 平時のWi-Fi名は手入力（コピー元の値は引き継がない）、保守用は Enter（=平時と同じ）、
+# Oracle 5問とAP名は Enter、最後にパスワード2つ。
+HOME_WIFI = "mitsumoba"
+_AFTER_HOST = [
     "172.22.13.21",
-    "",
-    "",
-    "",
-    "",
-    "",
-    "",
-    "",
-    "",
+    "", "", "",
+    HOME_WIFI, "",
+    "", "", "", "", "", "",
     "Abc12345",
     "ora12345",
 ]
@@ -109,13 +110,45 @@ def _kit_workdir(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def _run_hub_wizard(tmp_path: Path, lines: list[str], route=HEALTHY_ROUTE, addr=HEALTHY_ADDR):
-    # 実機の経路は読まない。既定は「重なりの無い機体」。
+def _fake_nmcli(kit: Path, conn="", ssid=""):
+    """疑似 nmcli。呼ばれた引数を calls.log に記録し、何も変更しない。"""
+    kit.mkdir(exist_ok=True)
+    script = kit / "fake-nmcli"
+    script.write_text(textwrap.dedent(f"""\
+        #!/usr/bin/env bash
+        echo "$*" >> "{kit}/nmcli-calls.log"
+        case "$*" in
+            *GENERAL.CONNECTION*) printf '%s\\n' '{conn}' ;;
+            *802-11-wireless.ssid*) printf '%s\\n' '{ssid}' ;;
+        esac
+        """), encoding="utf-8")
+    script.chmod(0o755)
+    return script
+
+
+def _fake_sysfs(tmp: Path) -> Path:
+    """内蔵無線 wlan0(brcmfmac)と USB 無線 wlan1(別ドライバ)だけがある疑似 sysfs。"""
+    net = tmp / "sysfs-net"
+    for ifname, driver in (("wlan0", "brcmfmac"), ("wlan1", "rtl8821cu")):
+        (net / ifname / "phy80211").mkdir(parents=True)
+        drv = tmp / "drivers" / driver
+        drv.mkdir(parents=True, exist_ok=True)
+        (net / ifname / "device").mkdir()
+        (net / ifname / "device" / "driver").symlink_to(drv)
+    return net
+
+
+def _run_hub_wizard(tmp_path: Path, lines: list[str], route=HEALTHY_ROUTE, addr=HEALTHY_ADDR,
+                    conn="", ssid=""):
+    # 実機の経路・nmcli・sysfs は読まない。既定は「重なりの無い機体」「いまのWi-Fiは読めない」。
     fake_ip = _fake_ip(tmp_path / ".kit", route, addr)
+    nm = _fake_nmcli(tmp_path / ".kit", conn, ssid)
     return run_bash(
         "timeout 20 bash -c 'source scripts/setup-hub-wizard.sh; main'",
         env=_env({"WIZARD_WORKDIR": str(tmp_path), "WIZARD_DRY_RUN": "1",
-                  "AP_SUBNET_IP_CMD": str(fake_ip)}),
+                  "AP_SUBNET_IP_CMD": str(fake_ip),
+                  "WIFI_ROLE_NMCLI": str(nm),
+                  "SYSFS_NET": str(_fake_sysfs(tmp_path))}),
         stdin="\n".join(lines) + "\n",
         check=False,
     )
@@ -156,7 +189,8 @@ def test_factory_ip_matching_origin_is_rejected(tmp_path):
     assert "172.22.13.17" in proc.stderr
 
 
-def test_ap_ssid_matching_origin_is_rejected(tmp_path):
+def test_ap_ssid_matching_origin_is_always_allowed(tmp_path):
+    # 旧ハブと同じ名前・パスワードにすれば既存の子が付く。名前だけでは拒否しない。
     origin = tmp_path / "origin.env"
     origin.write_text(ORIGIN, encoding="utf-8")
     proc = run_bash(
@@ -164,19 +198,47 @@ def test_ap_ssid_matching_origin_is_rejected(tmp_path):
         env=_env(),
         check=False,
     )
-    assert proc.returncode != 0
-    assert "presence-hub" in proc.stderr
+    assert proc.returncode == 0, proc.stderr
 
 
-def test_ap_ssid_matching_origin_is_allowed_when_replacing(tmp_path):
+def test_empty_ap_ssid_is_rejected(tmp_path):
     origin = tmp_path / "origin.env"
     origin.write_text(ORIGIN, encoding="utf-8")
     proc = run_bash(
-        f'{SITE}; {SOURCE}; wizard_validate_ap_ssid presence-hub "{origin}" 1',
+        f'{SITE}; {SOURCE}; wizard_validate_ap_ssid "" "{origin}"',
         env=_env(),
         check=False,
     )
-    assert proc.returncode == 0, proc.stderr
+    assert proc.returncode != 0
+
+
+def test_render_same_ap_ssid_alone_writes_only_the_ap_flag(tmp_path):
+    tmpl = tmp_path / "site.env.template"
+    tmpl.write_text(TEMPLATE, encoding="utf-8")
+    origin = tmp_path / "origin.env"
+    origin.write_text(ORIGIN, encoding="utf-8")
+    out = run_bash(
+        f'{SITE}; {SOURCE}; wizard_render_site_env "{tmpl}" "{origin}" '
+        f'pc12345 172.22.13.18 presence-hub',
+        env=_env(),
+    ).stdout
+    assert "ORIGIN_ALLOW_SAME_AP=1" in out
+    assert "ORIGIN_REPLACE" not in out
+
+
+def test_render_refuses_same_hostname_unless_confirmed(tmp_path):
+    tmpl = tmp_path / "site.env.template"
+    tmpl.write_text(TEMPLATE, encoding="utf-8")
+    origin = tmp_path / "origin.env"
+    origin.write_text(ORIGIN, encoding="utf-8")
+    cmd = (f'{SITE}; {SOURCE}; wizard_render_site_env "{tmpl}" "{origin}" '
+           'raspberrypi5 172.22.13.18 raspberrypi5-hub')
+    refused = run_bash(cmd, env=_env(), check=False)
+    assert refused.returncode != 0
+    assert "コピー元のラズパイと同じホスト名" in refused.stderr
+    assert "親機" not in refused.stderr
+    confirmed = run_bash(cmd + " 1", env=_env()).stdout
+    assert "ORIGIN_REPLACE=1" in confirmed
 
 
 def test_render_same_ap_ssid_writes_allow_flag(tmp_path):
@@ -302,38 +364,55 @@ def test_factory_ip_rejects_out_of_range_octet(tmp_path):
     assert proc.returncode != 0
 
 
-def test_mode_two_text_does_not_promise_auto_join_without_psk():
-    from pathlib import Path
+def test_prompts_keep_pc_number_factory_ip_and_ap_ssid_separate():
     text = Path("scripts/setup-hub-wizard.sh").read_text(encoding="utf-8")
-    assert "パスワードが旧ハブと同じときに限ります" in text
-    assert "クローンした子が自動で付きます" not in text
-    assert "間違えたら 0 で直前" in text
-    assert "親機は本当に止まっていますか" in text
-
-
-def test_coexist_prompts_keep_hostname_factory_ip_and_ap_ssid_separate():
-    from pathlib import Path
-    text = Path("scripts/setup-hub-wizard.sh").read_text(encoding="utf-8")
-    assert 'wizard_ask "このハブのホスト名"' in text
-    assert 'wizard_ask "このハブの工場固定IP"' in text
+    assert 'wizard_ask "PC番号（例: PC12345）")' in text       # 既定値なし
+    assert 'wizard_ask "工場の固定IP")' in text                # 既定値なし
     assert 'wizard_ask "子Pi用ハブAPの Wi-Fi名"' in text
     # ホスト名そのものを AP 名にすると ① と ⑥ が同じ値に見える
     assert 'wizard_ask "ドングルの AP 名" "${hostname}"' not in text
     assert "wizard_default_ap_ssid" in text
-    assert "wizard_sibling_name" in text
+    # コピー元の値を PC番号・固定IPの既定にしない（-2 を付ける旧方式も廃止）
+    assert "wizard_sibling_name" not in text
+    assert 'wizard_ask "このハブのホスト名"' not in text
+    assert 'wizard_ask "このハブの工場固定IP"' not in text
 
 
-def test_sibling_name_appends_dash_two():
-    proc = run_bash(
-        f'{SOURCE}; wizard_sibling_name raspberrypi5 raspberrypi5-2',
-        env=_env(),
-    )
-    assert proc.stdout.strip() == "raspberrypi5-2"
-    proc = run_bash(
-        f'{SOURCE}; wizard_sibling_name presence-hub presence-hub-2',
-        env=_env(),
-    )
-    assert proc.stdout.strip() == "presence-hub-2"
+def test_wizard_has_no_first_question_about_running_alongside_the_source():
+    text = Path("scripts/setup-hub-wizard.sh").read_text(encoding="utf-8")
+    assert "番号で選ぶ" not in text
+    assert "同時に動かす" not in text
+    assert "mode=" not in text
+
+
+def test_no_oyaki_wording_in_screen_text():
+    """画面・USB の README・手順書に「親機」を出さない（コピー元のラズパイと呼ぶ）。"""
+    for path in (
+        "scripts/setup-hub-wizard.sh",
+        "scripts/lib/site-env.sh",
+        "scripts/lib/wizard-prep.sh",
+        "scripts/pack-hub-usb.sh",
+        "scripts/copy-hub-from-usb.sh",
+        "docs/NEW-HUB-SETUP.md",
+        "docs/how-it-works/wizards/index.html",
+    ):
+        assert "親機" not in Path(path).read_text(encoding="utf-8"), path
+
+
+def test_is_pc_number():
+    ok = ["PC12345", "pc12345", "Pc00001"]
+    ng = ["PC1234", "PC123456", "tpc12345", "PC12345-2", "raspberrypi5", "", "PCabcde"]
+    for v in ok:
+        assert run_bash(f'{SOURCE}; wizard_is_pc_number "{v}"', env=_env(), check=False
+                        ).returncode == 0, v
+    for v in ng:
+        assert run_bash(f'{SOURCE}; wizard_is_pc_number "{v}"', env=_env(), check=False
+                        ).returncode != 0, v
+
+
+def test_normalize_hostname_lowercases():
+    proc = run_bash(f'{SOURCE}; wizard_normalize_hostname PC12345', env=_env())
+    assert proc.stdout.strip() == "pc12345"
 
 
 def test_default_ap_ssid_is_hostname_dash_hub():
@@ -411,17 +490,17 @@ def test_ask_double_angle_is_a_back_token():
     assert proc.stdout.strip() == "__WIZ_BACK__"
 
 
-def test_hub_wizard_back_from_ssid_reasks_hostname(tmp_path):
+def test_hub_wizard_back_from_factory_ip_reasks_pc_number(tmp_path):
     work = _kit_workdir(tmp_path)
     proc = _run_hub_wizard(
         work,
-        ["1", "tpc-wrong", "0", "tpc99999", ""] + _AFTER_SSID + ["y"],
+        _READY + ["PC11111", "0", "PC99999"] + _AFTER_HOST + ["y"],
     )
     assert proc.returncode == 0, proc.stderr + proc.stdout
-    assert "----- ① このハブのホスト名 -----" in proc.stdout
-    assert proc.stdout.count("----- ① このハブのホスト名 -----") >= 2
-    assert "① このハブのホスト名         : tpc99999" in proc.stdout
-    assert "tpc-wrong" not in proc.stdout.split("----- 確認 -----")[-1]
+    assert proc.stdout.count("----- ① PC番号（このハブの名前） -----") >= 2
+    confirm = proc.stdout.split("----- 確認 -----")[-1]
+    assert "① PC番号（ホスト名）         : pc99999" in confirm
+    assert "pc11111" not in confirm
     assert "DRY-RUN" in proc.stdout
     assert not (work / "site.env").exists()
 
@@ -430,17 +509,178 @@ def test_hub_wizard_confirm_jump_rewrites_factory_ip(tmp_path):
     work = _kit_workdir(tmp_path)
     proc = _run_hub_wizard(
         work,
-        ["1", "tpc12345", ""]
-        + _AFTER_SSID
-        + ["3", "172.22.13.22"]
-        + _AFTER_SSID[1:]
-        + ["y"],
+        _READY + ["PC12345"] + _AFTER_HOST + ["2", "172.22.13.22"] + _AFTER_HOST[1:] + ["y"],
     )
     assert proc.returncode == 0, proc.stderr + proc.stdout
     confirm = proc.stdout.split("----- 確認 -----")[-1]
     assert "172.22.13.22" in confirm
-    assert "tpc12345" in confirm
+    assert "172.22.13.21" not in confirm
+    assert "pc12345" in confirm
     assert "DRY-RUN" in proc.stdout
+
+
+def test_hub_wizard_confirm_jump_numbers_map_to_the_right_questions(tmp_path):
+    """確認画面の ①〜⑨ と、やり直しの飛び先が合っていること（質問の並び替えの回帰）。"""
+    expect = {
+        "1": "(質問 1/15)",
+        "2": "(質問 2/15)",
+        "3": "(質問 3/15)",
+        "4": "(質問 5/15)",
+        "5": "(質問 6/15)",
+        "6": "(質問 7/15)",
+        "7": "(質問 8/15)",
+        "8": "(質問 13/15)",
+        "9": "(質問 14/15)",
+    }
+    for num, heading in expect.items():
+        (tmp_path / f"n{num}").mkdir()
+        work = _kit_workdir(tmp_path / f"n{num}")
+        proc = _run_hub_wizard(
+            work,
+            _READY + ["PC12345"] + _AFTER_HOST + [num, "0", "n"],
+        )
+        tail = proc.stdout.split("----- 確認 -----")[-1]
+        assert heading in tail, (num, tail)
+        # 飛んだ先の1つ前の質問の見出しは、確認のあとには出ない
+        assert tail.count("(質問 ") >= 1
+
+
+# ---------------------------------------------------------------------------
+# 最初の質問の廃止と、「準備するもの」案内
+# ---------------------------------------------------------------------------
+def _headings(stdout):
+    import re
+    return [(int(n), int(t), label) for n, t, label in
+            re.findall(r"^\(質問 (\d+)/(\d+)\) (.+)$", stdout, flags=re.M)]
+
+
+def test_hub_wizard_starts_with_guide_then_the_pc_number_question(tmp_path):
+    work = _kit_workdir(tmp_path)
+    proc = _run_hub_wizard(work, _READY + ["PC12345"] + _AFTER_HOST + ["y"])
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    out = proc.stdout
+    assert out.index("【始める前に: 準備するもの】") < out.index("----- ① PC番号")
+    # 「番号で選ぶ」「同時に動かす」の最初の質問は無い
+    assert "同時に動かす" not in out
+    assert "コピー元と同じホスト名・工場IP・AP名でもよい" not in out
+    first = _headings(out)[0]
+    assert first[:2] == (1, 15)
+    assert first[2] == "PC番号"
+
+
+def test_prep_guide_matches_the_questions_asked(tmp_path):
+    """案内の項目一覧（名前・順番・総数）と、実際の質問の見出しが同じ定義から出ていること。"""
+    import re
+    work = _kit_workdir(tmp_path)
+    proc = _run_hub_wizard(work, _READY + ["PC12345"] + _AFTER_HOST + ["y"])
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    guide = proc.stdout.split("----- ① PC番号")[0]
+    total = int(re.search(r"これから (\d+) 個の質問", guide).group(1))
+    listed = re.findall(r"^\s*(\d+)\. \[[^\]]+\] (.+)$", guide, flags=re.M)
+    asked = _headings(proc.stdout)
+    assert total == len(listed) == len(asked) == 15
+    assert [(int(n), label) for n, label in listed] == [(n, label) for n, _, label in asked]
+    assert all(t == total for _, t, _ in asked)
+
+
+def test_prep_guide_marks_enter_only_and_must_items():
+    proc = run_bash(f'{SOURCE}; wizard_prep_guide', env=_env())
+    out = proc.stdout
+    must = [line for line in out.splitlines() if "[自分で入れる]" in line and ". [" in line]
+    enter = [line for line in out.splitlines() if "[Enter でよい]" in line and ". [" in line]
+    assert [x.split("] ")[1] for x in must] == [
+        "PC番号", "工場の固定IP", "平時のWi-Fi名（工場網を切ったとき戻るWi-Fi）",
+        "子Pi用APのパスワード", "Oracle のパスワード"]
+    assert len(enter) == 10
+    assert "いま使っているWi-Fiの名前で分かる" in out
+    assert "PCに貼ってある番号" in out
+    assert "情報システム部から受け取った資料" in out
+    assert "USB には入っていません" in out
+    assert "旧ハブと同じ名前とパスワードにすると、旧ハブでクローン済みの子が自動で付きます" in out
+    assert "画面には出ません" in out
+    assert "0 を入れると、1つ前の質問に戻れます" in out
+    assert "途中でやめても安全です" in out
+
+
+def test_hub_wizard_only_stops_once_before_the_questions(tmp_path):
+    """準備の Enter は1回だけ。ふつうの入力では「止まっていますか」も出ない。"""
+    work = _kit_workdir(tmp_path)
+    proc = _run_hub_wizard(work, _READY + ["PC12345"] + _AFTER_HOST + ["y"])
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert "止まっていますか" not in proc.stdout
+
+
+def test_hub_wizard_pc_number_and_factory_ip_have_no_default(tmp_path):
+    """Enter だけではコピー元の値にも -2 にもならない。"""
+    work = _kit_workdir(tmp_path)
+    answers = _READY + ["", "PC12345", "", "172.22.13.21"] + _AFTER_HOST[1:] + ["y"]
+    proc = _run_hub_wizard(work, answers)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert "PC番号が空です" in proc.stderr
+    assert "固定IPの形式が不正です" in proc.stderr
+    confirm = proc.stdout.split("----- 確認 -----")[-1]
+    assert "raspberrypi5" not in confirm
+    assert "172.22.13.17" not in confirm
+
+
+def test_hub_wizard_other_items_default_to_the_copy_source(tmp_path):
+    work = _kit_workdir(tmp_path)
+    proc = _run_hub_wizard(work, _READY + ["PC12345"] + _AFTER_HOST + ["y"])
+    confirm = proc.stdout.split("----- 確認 -----")[-1]
+    assert "172.22.13.1 / 10.166.1.70,10.166.1.17" in confirm
+    assert "HIME-H-REAP" in confirm
+    assert "ZHH001@10.166.5.93:1521/HHC001" in confirm
+    assert "HF1RCM01" in confirm
+    assert "⑧ 子Pi用ハブAPの Wi-Fi名     : pc12345-hub" in confirm
+
+
+def test_hub_wizard_non_standard_pc_number_asks_but_does_not_refuse(tmp_path):
+    work = _kit_workdir(tmp_path)
+    # 形が違う → y/N。N なら聞き直し、y なら通る。
+    proc = _run_hub_wizard(work, _READY + ["tpc12345", "n", "PC12345"] + _AFTER_HOST + ["y"])
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert "推奨の形（PC+数字5桁。例: PC12345）と違います: tpc12345" in proc.stdout
+    assert "① PC番号（ホスト名）         : pc12345" in proc.stdout
+    (tmp_path / "second").mkdir()
+    work2 = _kit_workdir(tmp_path / "second")
+    proc = _run_hub_wizard(work2, _READY + ["tpc12345", "y"] + _AFTER_HOST + ["y"])
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert "① PC番号（ホスト名）         : tpc12345" in proc.stdout
+
+
+def test_hub_wizard_same_hostname_as_source_warns_once(tmp_path):
+    work = _kit_workdir(tmp_path)
+    # y/N の N → PC番号の聞き直し。y なら先へ進む。
+    proc = _run_hub_wizard(
+        work, _READY + ["raspberrypi5", "y", "172.22.13.21", "n", "PC12345"]
+        + _AFTER_HOST + ["y"])
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert proc.stdout.count("コピー元のラズパイと同じです") == 1
+    assert "コピー元のラズパイは止まっていますか" not in proc.stderr   # 質問は read -p（端末のみ）
+    confirm = proc.stdout.split("----- 確認 -----")[-1]
+    assert "pc12345" in confirm
+    assert "raspberrypi5" not in confirm
+
+
+def test_hub_wizard_same_source_value_confirmed_stopped_goes_on(tmp_path):
+    work = _kit_workdir(tmp_path)
+    proc = _run_hub_wizard(
+        work, _READY + ["PC12345", "172.22.13.17", "y"] + _AFTER_HOST[1:] + ["y"])
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert "入れた 工場の固定IP は、コピー元のラズパイと同じです" in proc.stdout
+    confirm = proc.stdout.split("----- 確認 -----")[-1]
+    assert "172.22.13.17" in confirm
+
+
+def test_hub_wizard_same_source_value_back_returns_to_factory_ip(tmp_path):
+    work = _kit_workdir(tmp_path)
+    proc = _run_hub_wizard(
+        work, _READY + ["PC12345", "172.22.13.17", "0", "172.22.13.21"]
+        + _AFTER_HOST[1:] + ["y"])
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    confirm = proc.stdout.split("----- 確認 -----")[-1]
+    assert "172.22.13.21" in confirm
+    assert "172.22.13.17" not in confirm
 
 
 def test_already_configured_when_marker_exists(tmp_path):
@@ -533,7 +773,7 @@ def test_already_configured_p_redoes_ap_psk_without_bootstrap(tmp_path):
 # ---------------------------------------------------------------------------
 # AP のアドレスが自機の別経路と重なるときだけ、AP_GW_IP の候補を聞く(設計 §2.3)
 # ---------------------------------------------------------------------------
-_FULL_ANSWERS = ["1", "tpc12345", ""] + _AFTER_SSID
+_FULL_ANSWERS = _READY + ["PC12345"] + _AFTER_HOST
 
 
 def test_wizard_asks_for_ap_gw_ip_only_when_the_range_overlaps(tmp_path):
@@ -575,3 +815,166 @@ def test_render_writes_the_accepted_ap_gw_ip_and_inherits_otherwise(tmp_path):
     assert "AP_GW_IP=10.42.1.1" in accepted.splitlines()
     inherited = run_bash(cmd, env=_env()).stdout
     assert "AP_GW_IP=10.42.0.1" in inherited.splitlines()
+
+
+# ---------------------------------------------------------------------------
+# 平時のWi-Fi(HOME_SSID)と保守用Wi-Fi(ADMIN_SSID)の質問
+# ---------------------------------------------------------------------------
+# 質問 6(平時)・7(保守用)の前まで: 固定IP, ゲートウェイ, DNS, 工場のWi-Fi名。
+_TO_HOME = ["172.22.13.21", "", "", ""]
+# 保守用のあと: Oracle 5問 + AP名は Enter、パスワード2つ。
+_FROM_ORACLE = ["", "", "", "", "", "", "Abc12345", "ora12345"]
+
+
+def _wizard_with(tmp_path, middle, tail=("y",), **kw):
+    work = _kit_workdir(tmp_path)
+    answers = _READY + ["PC12345"] + _TO_HOME + middle + _FROM_ORACLE + list(tail)
+    return _run_hub_wizard(work, answers, **kw), work
+
+
+def _confirm(proc):
+    return proc.stdout.split("----- 確認 -----")[-1]
+
+
+def test_home_and_admin_questions_sit_after_the_factory_wifi_and_before_oracle(tmp_path):
+    proc, _ = _wizard_with(tmp_path, [HOME_WIFI, ""])
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    labels = [label for _, _, label in _headings(proc.stdout)]
+    i = labels.index("工場のWi-Fi名")
+    assert labels[i + 1].startswith("平時のWi-Fi名")
+    assert labels[i + 2].startswith("保守用のWi-Fi名")
+    assert labels[i + 3] == "Oracle のホスト"
+
+
+def test_home_ssid_is_never_inherited_from_the_copy_source_and_admin_defaults_to_home(tmp_path):
+    proc, _ = _wizard_with(tmp_path, [HOME_WIFI, ""])
+    confirm = _confirm(proc)
+    assert f"⑤ 平時のWi-Fi名              : {HOME_WIFI}" in confirm
+    assert f"⑥ 保守用のWi-Fi名            : {HOME_WIFI}" in confirm
+    # 雛形・コピー元の値は出ない
+    assert "UFI_103134" not in proc.stdout
+    assert "F660P" not in proc.stdout
+
+
+def test_admin_ssid_can_differ_from_home(tmp_path):
+    proc, _ = _wizard_with(tmp_path, [HOME_WIFI, "MasaのiPhone"])
+    confirm = _confirm(proc)
+    assert f"⑤ 平時のWi-Fi名              : {HOME_WIFI}" in confirm
+    assert "⑥ 保守用のWi-Fi名            : MasaのiPhone" in confirm
+
+
+def test_home_default_is_the_current_builtin_wifi_ssid(tmp_path):
+    proc, work = _wizard_with(tmp_path, ["", ""], conn="mitsumoba-profile", ssid="mitsumoba")
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert "いま、この機械がつながっているWi-Fiの名前を [] に出しています" in proc.stdout
+    confirm = _confirm(proc)
+    assert "⑤ 平時のWi-Fi名              : mitsumoba" in confirm
+    assert "⑥ 保守用のWi-Fi名            : mitsumoba" in confirm
+    # nmcli は内蔵無線(wlan0)の現在の接続を「読む」だけ。変更系は呼ばない。
+    calls = (work / ".kit" / "nmcli-calls.log").read_text(encoding="utf-8").splitlines()
+    assert "-g GENERAL.CONNECTION device show wlan0" in calls
+    assert "-g 802-11-wireless.ssid connection show mitsumoba-profile" in calls
+    changing = {"up", "down", "modify", "add", "delete", "connect"}
+    assert not any(changing & set(c.split()) for c in calls)
+
+
+def test_home_default_is_empty_when_already_on_the_factory_wifi(tmp_path):
+    # いま工場網につながっている(=戻り先として意味がない)なら既定にしない。入力を求める。
+    proc, _ = _wizard_with(tmp_path, ["", HOME_WIFI, ""], conn="factory", ssid="HIME-H-REAP")
+    assert "戻り先が決まりません" in proc.stderr
+    assert f"⑤ 平時のWi-Fi名              : {HOME_WIFI}" in _confirm(proc)
+
+
+def test_empty_home_asks_again_and_never_falls_back_to_the_copy_source(tmp_path):
+    proc, _ = _wizard_with(tmp_path, ["", "", HOME_WIFI, ""])
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert proc.stderr.count("戻り先が決まりません") == 2
+    assert "UFI_103134" not in _confirm(proc)
+    assert f"⑤ 平時のWi-Fi名              : {HOME_WIFI}" in _confirm(proc)
+
+
+def test_home_can_be_decided_later_with_one_warning_line(tmp_path):
+    proc, _ = _wizard_with(tmp_path, ["あとで", "MasaのiPhone"])
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert proc.stderr.count("平時のWi-Fiを決めていません") == 1
+    confirm = _confirm(proc)
+    assert "⑤ 平時のWi-Fi名              : （あとで決める）" in confirm
+    assert "⑥ 保守用のWi-Fi名            : MasaのiPhone" in confirm
+
+
+def test_admin_has_no_default_and_asks_again_when_home_was_left_for_later(tmp_path):
+    proc, _ = _wizard_with(tmp_path, ["あとで", "", "MasaのiPhone"])
+    assert "保守用のWi-Fi名が空です" in proc.stderr
+    assert "⑥ 保守用のWi-Fi名            : MasaのiPhone" in _confirm(proc)
+
+
+def test_zero_goes_back_oracle_to_admin_to_home_to_factory_wifi(tmp_path):
+    work = _kit_workdir(tmp_path)
+    # 保守用まで答え → Oracle で 0(保守用へ) → 0(平時へ) → 0(工場のWi-Fi名へ) → 0(DNSへ)
+    proc = _run_hub_wizard(
+        work,
+        _READY + ["PC12345"] + _TO_HOME + [HOME_WIFI, "", "0", "0", "0", "0", "n"],
+    )
+    labels = [label.split("（")[0] for _, _, label in _headings(proc.stdout)]
+    tail = labels[labels.index("工場のWi-Fi名") + 1:]
+    assert tail[:7] == ["平時のWi-Fi名", "保守用のWi-Fi名", "Oracle のホスト", "保守用のWi-Fi名",
+                        "平時のWi-Fi名", "工場のWi-Fi名", "工場のDNS"]
+
+
+def test_render_writes_the_wizard_answers_and_does_not_inherit_the_template(tmp_path):
+    tmpl = tmp_path / "site.env.template"
+    tmpl.write_text(TEMPLATE, encoding="utf-8")
+    origin = tmp_path / "origin.env"
+    origin.write_text(ORIGIN_PACK, encoding="utf-8")
+    run = lambda pre: run_bash(  # noqa: E731
+        f'{SITE}; {SOURCE}; {pre} wizard_render_site_env "{tmpl}" "{origin}" '
+        f'presence-hub-2 172.22.13.18 presence-hub-2-hub',
+        env=_env(), check=False).stdout
+    body = run('WIZ_HOME_SSID="Masa iPhone" WIZ_ADMIN_SSID=mitsumoba')
+    assert 'HOME_SSID="Masa iPhone"' in body
+    assert "ADMIN_SSID=mitsumoba" in body
+    assert "UFI_103134" not in body
+    assert "F660P" not in body
+    # 「あとで決める」は空のまま書く(雛形の値には戻らない)
+    later = run('WIZ_HOME_SSID="" WIZ_ADMIN_SSID=mitsumoba')
+    assert "\nHOME_SSID=\n" in later
+    assert "UFI_103134" not in later
+
+
+def test_default_home_ssid_reads_only_and_returns_nothing_when_unreadable(tmp_path):
+    kit = tmp_path / "k"
+    nm = _fake_nmcli(kit, conn="--", ssid="x")
+    base = {"WIFI_ROLE_NMCLI": str(nm), "SYSFS_NET": str(_fake_sysfs(tmp_path))}
+    # 接続していない("--")
+    out = run_bash(f'{SOURCE}; wizard_default_home_ssid HIME-H-REAP', env=_env(base)).stdout
+    assert out.strip() == ""
+    # 内蔵無線が見つからない
+    out = run_bash(f'{SOURCE}; wizard_default_home_ssid HIME-H-REAP',
+                   env=_env({**base, "SYSFS_NET": str(tmp_path / "none")})).stdout
+    assert out.strip() == ""
+    # nmcli が無い
+    out = run_bash(f'{SOURCE}; wizard_default_home_ssid HIME-H-REAP',
+                   env=_env({**base, "WIFI_ROLE_NMCLI": str(tmp_path / "missing")})).stdout
+    assert out.strip() == ""
+
+
+def test_wizard_shows_one_wifi_notice_line_only_when_phase50_logged_one(tmp_path):
+    # フェーズ50 が .kit/preflight.log に注意を残したときだけ、完了画面に1行出す。
+    (tmp_path / ".kit").mkdir()
+    cmd = f'source scripts/setup-hub-wizard.sh; wizard_wifi_notice "{tmp_path}"'
+    assert run_bash(cmd, env=dict(os.environ)).stdout == ""
+    (tmp_path / ".kit" / "preflight.log").write_text(
+        "=== Wi-Fi の注意(50-ap) ===\nx\n=== /Wi-Fi の注意 ===\n", encoding="utf-8")
+    out = run_bash(cmd, env=dict(os.environ)).stdout
+    assert out.count("\n") == 1
+    assert "Wi-Fi の注意が出ています。ログを確認してください" in out
+
+
+def test_wizard_without_user_environment(tmp_path, monkeypatch):
+    monkeypatch.delenv("USER", raising=False)
+    monkeypatch.delenv("LOGNAME", raising=False)
+    monkeypatch.delenv("SUDO_USER", raising=False)
+    work = _kit_workdir(tmp_path)
+    proc = _run_hub_wizard(work, _READY + ["PC12345"] + _AFTER_HOST + ["y"])
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert _headings(proc.stdout)[0][2] == "PC番号"

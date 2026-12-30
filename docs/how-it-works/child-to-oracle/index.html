@@ -401,7 +401,7 @@ ping 10.42.0.1            <span class="cm"># ハブに届けばOK</span>
 nmcli device wifi list | grep presence-hub   <span class="cm"># 電波が見えるか</span></pre></div>
 
     <div class="callout warn reveal"><span class="lbl">前提</span><span class="ico">⚠️</span>
-      この電波が出ているのは、ハブ側で<strong>AP（presence-hub）が起動しているとき</strong>だけです。ハブで Desktop「HIME-H-REAP 接続」を押すと、APの起動とMQTTの公開まで自動で整います。パスワードはハブの <code>secrets.env</code> の <code>WIFI_AP_PSK</code> で管理しているので、変更したらこの資料も直してください。
+      この電波が出ているのは、ハブ側で<strong>AP（presence-hub）が起動しているとき</strong>だけです。ハブで Desktop「工場WiFiに接続」を押すと、APの起動とMQTTの公開まで自動で整います。パスワードはハブの <code>secrets.env</code> の <code>WIFI_AP_PSK</code> で管理しているので、変更したらこの資料も直してください。
     </div>
 
     <div class="dist reveal">
@@ -435,7 +435,7 @@ nmcli device wifi list | grep presence-hub   <span class="cm"># 電波が見え�
     </div>
 
     <div class="callout warn reveal"><span class="lbl">注意</span><span class="ico">⚠️</span>
-      子Piが書き込めるのは、ハブで <strong>mosquitto を子Pi向けに公開しているとき</strong>だけ（10.42.0.1 のみにバインド＝工場網には晒さない）。Desktopの「HIME-H-REAP 接続」を押すと、AP起動とこの公開まで自動で整います。
+      子Piが書き込めるのは、ハブで <strong>mosquitto を子Pi向けに公開しているとき</strong>だけ（10.42.0.1 のみにバインド＝工場網には晒さない）。Desktopの「工場WiFiに接続」を押すと、AP起動とこの公開まで自動で整います。
     </div>
 
     <div class="insight reveal">

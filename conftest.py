@@ -7,6 +7,13 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 
 
+@pytest.fixture(autouse=True)
+def _never_touch_the_real_fleet_ui_server(monkeypatch):
+    """70-desktop.sh / fleet-monitor.sh は、8090 の古いサーバーを入れ替える。
+    どのテストも、実機で動いているサーバーに触れないよう、待ち受けの無いポートへ向ける。"""
+    monkeypatch.setenv("FLEET_UI_PORT", "1")
+
+
 @pytest.fixture
 def fake_bin(tmp_path, monkeypatch):
     """PATH の先頭に偽コマンドを置くためのフィクスチャ。

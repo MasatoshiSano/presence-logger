@@ -8,6 +8,8 @@
 """
 import re
 
+import pytest
+
 from fleet_ui.provision import (
     add_to_inventory,
     adopt_keeping_identity,
@@ -16,9 +18,33 @@ from fleet_ui.provision import (
     register_host_key,
     register_new_child,
     rename_and_reboot,
+    reset_plan_payload,
     stop_publisher,
     wait_for_return,
 )
+from scripts.tests.child_tree import FakeChildHost, make_child_tree
+
+
+@pytest.fixture(autouse=True)
+def _no_real_ssh(tmp_path, monkeypatch):
+    """本物の ssh が走ったら即失敗。child_reset も tmp_path の外は拒否する。
+
+    既定引数に束縛された run_cmd は関数の差し替えでは防げないので、subprocess.run 側で
+    ネットワーク・特権系のコマンドだけ止める。"""
+    import os
+    import subprocess
+
+    monkeypatch.setenv("CHILD_RESET_TEST_JAIL", str(tmp_path))
+    real_run = subprocess.run
+    blocked = {"ssh", "ssh-keyscan", "scp", "rsync", "sudo", "systemctl", "systemd-run"}
+
+    def guarded(cmd, *a, **k):
+        argv0 = os.path.basename(cmd[0]) if isinstance(cmd, list | tuple) and cmd else ""
+        if argv0 in blocked:
+            raise AssertionError(f"本物の {argv0} を呼ぼうとした")
+        return real_run(cmd, *a, **k)
+
+    monkeypatch.setattr(subprocess, "run", guarded)
 
 
 def _recorder(fail_on=None, out=""):
@@ -271,9 +297,13 @@ def test_register_new_child_blanks_sta_and_renames(tmp_path):
     from fleet_ui.provision import StepResult
 
     calls = []
+    child = FakeChildHost()
 
-    def run(cmd):
+    def run(cmd, input_text=None):
         calls.append(cmd)
+        reply = child.handle_cmd(cmd, input_text)
+        if reply is not None:
+            return reply
         if "ssh-keyscan" in cmd:
             return "hostkey-line\n"
         if _is_align(cmd):
@@ -365,11 +395,15 @@ def test_wait_for_return_fails_when_the_child_never_answers():
 # --- B2-T11: 付け替え先ハブの AP_GW_IP へ送り先を揃える ---------------------------------
 
 
-def _adopt_runner(align=None):
+def _adopt_runner(align=None, child=None):
     calls = []
+    child = child or FakeChildHost()
 
-    def run(cmd):
+    def run(cmd, input_text=None):
         calls.append(cmd)
+        reply = child.handle_cmd(cmd, input_text)
+        if reply is not None:
+            return reply
         if cmd[-1] == "hostname":
             return "zero2\n"
         if "ssh-keyscan" in cmd:
@@ -380,6 +414,7 @@ def _adopt_runner(align=None):
         return ""
 
     run.calls = calls
+    run.child = child
     return run
 
 
@@ -489,3 +524,125 @@ def test_register_new_child_rejects_bad_site_env_gw_before_stopping_anything(tmp
     assert not res.ok
     assert "AP_GW_IP" in res.message
     assert run.calls == []
+
+
+# --- クローン増設: 改名の前に、持ち越した未送信の記録を空にする -------------------------------
+
+
+def _reset_kind(cmd):
+    inner = cmd[-1]
+    for needle, name in (
+        ("python3 - plan", "plan"),
+        ("python3 - apply", "apply"),
+        ("python3 - verify", "verify"),
+        ("systemctl stop picamera", "stop"),
+        ("systemctl start picamera", "start"),
+        ("stop child-csv-to-mqtt", "stop_publisher"),
+        ("clone-backup", "blank"),
+        ("set-hostname", "rename"),
+    ):
+        if needle in inner:
+            return name
+    return "other"
+
+
+def test_register_new_child_resets_before_rename(tmp_path):
+    root = make_child_tree(tmp_path)
+    run = _adopt_runner(child=FakeChildHost(root))
+    res, _inv = _register(tmp_path, run, gw_line="AP_GW_IP=10.42.1.1")
+    assert res.ok, res.message
+    kinds = [k for k in (_reset_kind(c) for c in run.calls)
+             if k in ("stop_publisher", "plan", "stop", "apply", "verify", "blank", "rename")]
+    assert kinds == ["stop_publisher", "plan", "stop", "apply", "verify", "blank", "rename"]
+    # 疑似の子は実際に空になり、実測の件数が結果に出る
+    assert not (root / "home" / "pi" / "outbox" / "a.csv").exists()
+    assert not list((root / "home" / "pi").glob("ack.db*"))
+    assert "未送信の記録を消しました" in res.message
+    assert "3 行" in res.message
+    assert "局番号は空" in res.message
+
+
+def test_register_new_child_does_not_rename_when_verify_finds_leftovers(tmp_path):
+    root = make_child_tree(tmp_path)
+    child = FakeChildHost(root, regrow=True)
+    run = _adopt_runner(child=child)
+    res, inv = _register(tmp_path, run, gw_line="AP_GW_IP=10.42.1.1")
+    assert not res.ok
+    kinds = [_reset_kind(c) for c in run.calls]
+    assert "rename" not in kinds
+    assert "blank" not in kinds
+    assert not any("sudo reboot" in c[-1] for c in run.calls)
+    assert "改名はしていません" in res.message
+    assert "pizero2w-3.local" not in inv.read_text(encoding="utf-8")
+
+
+def test_register_new_child_does_not_apply_when_stop_is_not_confirmed(tmp_path):
+    root = make_child_tree(tmp_path)
+    run = _adopt_runner(child=FakeChildHost(root, stop_fails=True))
+    res, _inv = _register(tmp_path, run, gw_line="AP_GW_IP=10.42.1.1")
+    assert not res.ok
+    kinds = [_reset_kind(c) for c in run.calls]
+    assert "apply" not in kinds
+    assert "rename" not in kinds
+    assert (root / "home" / "pi" / "outbox" / "a.csv").exists()
+
+
+def test_register_new_child_stdin_is_the_script_and_runner_must_accept_it(tmp_path):
+    """標準入力を受けられない runner では、黙って落とさず失敗(改名しない)。"""
+    from fleet_ui import child_reset_remote
+
+    root = make_child_tree(tmp_path)
+    child = FakeChildHost(root)
+    run = _adopt_runner(child=child)
+    res, _inv = _register(tmp_path, run, gw_line="AP_GW_IP=10.42.1.1")
+    assert res.ok
+    assert child.stdin_seen == [child_reset_remote.load_script()] * 3
+    calls = []
+
+    def no_stdin(cmd):  # input_text を受けない
+        calls.append(cmd)
+        return ""
+
+    (tmp_path / "second").mkdir()
+    res, _inv = _register(tmp_path / "second", no_stdin)
+    assert not res.ok
+    assert not any("set-hostname" in c[-1] for c in calls)
+
+
+# --- 取り込み: 消さずに件数だけ見せる -----------------------------------------------------
+
+
+def test_adopt_never_erases_and_shows_the_count(tmp_path):
+    root = make_child_tree(tmp_path)
+    before = sorted(str(p) for p in root.rglob("*"))
+    run = _adopt_runner(child=FakeChildHost(root))
+    res, _inv = _adopt(tmp_path, run, gw_line="AP_GW_IP=10.42.1.1")
+    assert res.ok, res.message
+    kinds = [_reset_kind(c) for c in run.calls]
+    assert "plan" in kinds
+    assert not {"stop", "apply", "verify", "start"} & set(kinds)  # 止めない・消さない
+    assert "消していません" in res.message
+    assert "3 行" in res.message
+    assert sorted(str(p) for p in root.rglob("*")) == before
+    assert (root / "home" / "pi" / "outbox" / "a.csv").exists()
+
+
+def test_adopt_succeeds_even_when_count_is_unavailable(tmp_path):
+    run = _adopt_runner(child=FakeChildHost(truncate=("plan",)))
+    res, _inv = _adopt(tmp_path, run)
+    assert res.ok, res.message
+    assert "件数は確認できません" in res.message
+
+
+def test_reset_plan_payload_direct_changes_nothing(tmp_path):
+    root = make_child_tree(tmp_path)
+    run = _adopt_runner(child=FakeChildHost(root))
+    payload = reset_plan_payload("10.42.1.9", runner=run)
+    assert payload["ok"]
+    assert payload["total"] > 0
+    assert payload["plan"]["OUTBOX_LINES"] == "3"
+    assert [_reset_kind(c) for c in run.calls] == ["plan"]
+    bad = reset_plan_payload("10.42.1.9; rm", runner=run)
+    assert not bad["ok"]
+    assert bad["total"] is None
+    assert len(run.calls) == 1  # 不正な IP では ssh しない

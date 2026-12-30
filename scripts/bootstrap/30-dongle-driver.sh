@@ -2,7 +2,7 @@
 # 30-dongle-driver.sh — ELECOM WDC-433DU2H2-B (RTL8811AU / 056e:4010) を使えるようにする。
 #
 # 素の Raspberry Pi OS では pegasus(USB有線LANドライバ)が 056e:4010 に誤マッチ
-# して probe が -110 で失敗し、wlan1 自体が現れない。カーネル内蔵 rtw88 は
+# して probe が -110 で失敗し、ドングルの無線自体が現れない。カーネル内蔵 rtw88 は
 # 8821cu 系のみで RTL8811AU 非対応のため、外部ドライバを DKMS で入れる。
 #
 # USB キットにソースがあれば git clone しない(工場網へ切り替えたあとでも
@@ -14,10 +14,15 @@ REPO_DIR="$(cd "$HERE/../.." && pwd)"
 source "$REPO_DIR/scripts/lib/site-env.sh"
 # shellcheck source=scripts/lib/kit-copy.sh
 source "$REPO_DIR/scripts/lib/kit-copy.sh"
+# shellcheck source=scripts/lib/wifi-role.sh
+source "$REPO_DIR/scripts/lib/wifi-role.sh"
+# shellcheck source=scripts/lib/offline-kit.sh
+source "$REPO_DIR/scripts/lib/offline-kit.sh"
 PATCH="$HERE/patches/8821au-add-elecom-056e-4010.patch"
 SRC_DIR="${DONGLE_SRC_DIR:-/usr/local/src/8821au}"
 DRIVER_REPO="${DONGLE_REPO:-https://github.com/morrownr/8821au-20210708.git}"
 DONGLE_KIT_SRC="${DONGLE_KIT_SRC:-$REPO_DIR/.kit/driver/8821au}"
+DONGLE_MODPROBE_CONF="${DONGLE_MODPROBE_CONF:-/etc/modprobe.d/8821au.conf}"
 
 dongle_render_modprobe_conf() {
     # rtw_country_code=JP … 未設定だと5GHzで CTRL-EVENT-ASSOC-REJECT status_code=1
@@ -51,7 +56,7 @@ dongle_already_working() {
     iw phy "$phy" info 2>/dev/null | grep -q -- '\* AP'
 }
 
-# 「wlan1 が出た」だけでは足りない。rtw_country_code が JP でないと
+# 「ドングルの無線が出た」だけでは足りない。rtw_country_code が JP でないと
 # 5GHz で ASSOC-REJECT になり、症状が AP 設定ミスに見えてしまう。
 dongle_verify() {
     local ifname="${1:-wlan1}" ok=0
@@ -76,6 +81,13 @@ dongle_ensure_source() {
         return
     fi
     if [ ! -d "$dest" ]; then
+        # オフライン専用のとき、ここでネットに出ない。キットに原本が無いなら止める。
+        if offline_kit_enabled "$REPO_DIR"; then
+            echo "ドングルのドライバ原本(8821au)が USB にありません。ネットには出ないので止めます。" >&2
+            echo "  見た場所: ${DONGLE_KIT_SRC:-$REPO_DIR/.kit/driver/8821au}" >&2
+            echo "  コピー元で USB を作り直すか、ネットが使えるなら PRESENCE_ALLOW_NETWORK=1 を付けて実行してください" >&2
+            return 1
+        fi
         echo "==> ドライバソースを git clone"
         git clone --depth=1 "$DRIVER_REPO" "$dest" || return 1
     fi
@@ -90,11 +102,19 @@ dongle_ensure_source() {
 
 main() {
     site_env_require
-    local ifname="${AP_IF:-wlan1}"
-    if dongle_already_working "$ifname"; then
-        echo "$ifname は既に動作し AP 対応です。スキップします"
-        return 0
-    fi
+    offline_kit_enter "$REPO_DIR" || return 1
+    # ドングルの無線は名前(wlan0/wlan1)でなく「内蔵以外の無線」で決める。
+    # 名前で見ると、入れ替わったときに内蔵(brcmfmac も AP 対応)を「既に動作」と誤認してスキップする。
+    local ifname rc
+    ifname="$(wifi_role_ap 2>/dev/null)"; rc=$?
+    case "$rc" in
+        0) if dongle_already_working "$ifname"; then
+               echo "$ifname($(wifi_if_driver "$ifname"))は既に動作し AP 対応です。スキップします"
+               return 0
+           fi ;;
+        2) echo "==> ドングルの無線がまだ見えません。ドライバを入れます"; ifname="" ;;
+        *) wifi_role_ap >/dev/null; return 1 ;;   # 明示 AP_IF が内蔵・無線でない、または候補が複数(理由は標準エラーへ)
+    esac
 
     echo "==> 検出されている USB デバイス"; lsusb | grep -i "056e:4010" || true
 
@@ -102,16 +122,30 @@ main() {
 
     # install-driver.sh がモジュールを読み込むので、オプションは先に置く。
     echo "==> モジュールオプションを配置"
-    dongle_render_modprobe_conf > /etc/modprobe.d/8821au.conf
+    dongle_render_modprobe_conf > "$DONGLE_MODPROBE_CONF"
 
     echo "==> DKMS でビルド・導入"
     ( cd "$SRC_DIR" && ./install-driver.sh NoPrompt ) || return 1
+
+    # install-driver.sh は /etc/modprobe.d/8821au.conf をソース既定の内容(rtw_led_ctrl=1 だけ)で
+    # 上書きする。国設定(JP)と省電力OFFが消えるので、導入の「後」に書き直したものを正とする。
+    echo "==> モジュールオプションを書き直し(install-driver.sh の上書き対策)"
+    dongle_render_modprobe_conf > "$DONGLE_MODPROBE_CONF" || return 1
 
     # 既に古いモジュールが載っていた場合、オプションは読み直さないと効かない。
     modprobe -r 8821au 2>/dev/null || true
     modprobe 8821au || true
     sleep 2
 
+    # 導入後に無線の名前を決め直す(導入前は無かった)。
+    if ! ifname="$(wifi_role_ap)"; then
+        # 明示の AP_IF の無線が、ドライバを入れても出なかった(rc2)場合を含む。
+        wifi_role_ap >/dev/null   # 理由を標準エラーへ
+        echo "✖ ドライバを入れたあとも、子Pi用の無線が見つかりません。" >&2
+        echo "  再起動で wlan0/wlan1 の名前が入れ替わった可能性があります。" >&2
+        echo "  site.env の AP_IF を auto にすると、内蔵以外の無線を自動で選びます。" >&2
+        return 1
+    fi
     dongle_verify "$ifname" || return 1
     echo "✅ $ifname が AP 対応で使えます"
 }

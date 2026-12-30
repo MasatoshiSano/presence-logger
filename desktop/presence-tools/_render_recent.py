@@ -49,7 +49,7 @@ def render(text: str) -> str:
         if error_message:
             out.append(f"     {error_message}")
         out.append("")
-        out.append("  ヒント: HIME-H-REAP に接続中か確認してください（未接続だとDBに届きません）。")
+        out.append("  ヒント: 工場WiFiに接続中か確認してください（未接続だとDBに届きません）。")
         return "\n".join(out)
 
     if not rows:

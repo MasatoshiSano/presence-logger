@@ -8,6 +8,7 @@ def _msg(topic: str, payload: dict) -> MagicMock:
     m = MagicMock()
     m.topic = topic
     m.payload = json.dumps(payload).encode("utf-8")
+    m.retain = False
     return m
 
 
@@ -16,7 +17,8 @@ def test_connect_starts_paho_loop():
         client = paho_cls.return_value
         c = DetectorMqttClient(client_id_prefix="x")
         c.connect_and_loop(host="mosquitto", port=1883)
-        client.connect.assert_called_once_with("mosquitto", 1883, keepalive=60)
+        client.connect_async.assert_called_once_with("mosquitto", 1883, keepalive=60)
+        client.connect.assert_not_called()
         client.loop_start.assert_called_once()
 
 

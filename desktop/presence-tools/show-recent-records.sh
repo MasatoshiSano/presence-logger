@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # show-recent-records.sh
-# HHC001 に「実際に上がっている」直近 N 件を、この拠点の STA_NO1/2/3 で
+# Oracle(site.env の ORACLE_SERVICE)に「実際に上がっている」直近 N 件を、この拠点の STA_NO1/2/3 で
 # 絞って最新順に表示する。docker ログではなく Oracle を直接 SELECT する
 # ので「本当にDBへ入ったか」の確証になる。読み取り専用・sudo 不要。
 #
 #   使い方:  bash show-recent-records.sh [件数=30]
 #
 # 仕組み:
+#   - 工場WiFiの名前(=profiles.yaml のプロファイル名)は site.env の FACTORY_SSID から取る
 #   - 非秘密の接続情報(host/service/user/table/station)は profiles.yaml から読む
 #   - Oracle パスワードは bridge コンテナの環境変数から取る(secrets.env は
 #     root専用のため。pi は docker グループなので docker exec で参照可能)
@@ -14,7 +15,8 @@
 #     (サイドカーは presence-net 内のみで待受、ホストにポート公開していない)
 set -uo pipefail
 
-HUB_MODE="${HUB_MODE:-0}"
+# HUB_MODE は main で site_names_load の「後」に既定値(0)を入れる。ここで先に入れると
+# 環境変数扱いになり、site.env の HUB_MODE=1 が読み飛ばされる(関数側は ${HUB_MODE:-0} で読む)。
 BRIDGE_CONTAINER="${BRIDGE_CONTAINER:-presence-bridge}"
 JDBC_CONTAINER="${JDBC_CONTAINER:-presence-oracle-jdbc}"
 SIDECAR_IN="${SIDECAR_IN:-http://127.0.0.1:8086}"
@@ -23,7 +25,7 @@ PW_ENV="${PW_ENV:-ORACLE_PASSWORD_HHC}"
 recent_default_sta_no() {
     # ハブ(カメラ無し)では親の局番は placeholder であり、Oracle には子の局番しか
     # 無い。既定のまま絞ると常に0件になるので「すべて」を既定にする。
-    [ "$HUB_MODE" = "1" ] && { printf '*\n'; return 0; }
+    [ "${HUB_MODE:-0}" = "1" ] && { printf '*\n'; return 0; }
     printf '%s\n' "$2"
 }
 
@@ -35,23 +37,28 @@ resolve_sta() {  # $1=入力 $2=既定（recent_default_sta_no。* は絞らな�
 }
 
 main() {
-    # site.env があれば読む(HUB_MODE / HOME_SSID / PROFILE_NAME 等)。
-    # 無い機体でも従来どおり動くよう、失敗は無視する。
-    _SITE_ENV="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/site.env"
-    # shellcheck disable=SC1090
-    [ -f "$_SITE_ENV" ] && { set -a; source "$_SITE_ENV"; set +a; }
+    # 拠点ごとの名前は site.env が唯一の出どころ。ツールはデスクトップへコピーされて
+    # リポジトリの外から動くので、リポジトリを探してからその site.env を読む。
+    # shellcheck source=desktop/presence-tools/_find-repo.sh
+    source "$(dirname "${BASH_SOURCE[0]}")/_find-repo.sh"
+    PRESENCE_REPO="$(presence_repo_dir)" || exit 1
+    # shellcheck source=scripts/lib/site-names.sh
+    source "$PRESENCE_REPO/scripts/lib/site-names.sh"
+    _SITE_ENV="${PRESENCE_SITE_ENV:-$PRESENCE_REPO/site.env}"
+    site_names_load "$_SITE_ENV" || true
+    site_names_require_factory "$_SITE_ENV" "${PROFILES_YAML:-/etc/presence-logger/profiles.yaml}" || exit 1
+    PROFILE_NAME="${PROFILE_NAME:-$FACTORY_SSID}"
     HUB_MODE="${HUB_MODE:-0}"
 
     DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     LIMIT="${1:-30}"
 
-    PROFILE_NAME="${PROFILE_NAME:-${FACTORY_SSID:-HIME-H-REAP}}"
     PROFILES_YAML="${PROFILES_YAML:-/etc/presence-logger/profiles.yaml}"
     [[ -f "$PROFILES_YAML" ]] || PROFILES_YAML="$DIR/../../projects/presence-logger/config/profiles.yaml.example"
 
     echo "===================================================================="
     echo " presence-logger 直近記録ビューア（DBを直接確認）"
-    echo "   テーブル: HHC001 / 直近 ${LIMIT} 件・最新順"
+    echo "   直近 ${LIMIT} 件・最新順（接続先のDBは下に表示）"
     echo "===================================================================="
 
     # --- 現在のSSIDを確認（未接続なら警告。DBは工場網内からしか届かない）---
@@ -62,7 +69,7 @@ main() {
     echo "   現在のSSID: ${SSID:-(不明)}"
     if [[ "$SSID" != "$PROFILE_NAME" ]]; then
         echo "   ⚠ SSID が $PROFILE_NAME ではありません。"
-        echo "     先に「HIME-H-REAP に接続」を実行してから開いてください。"
+        echo "     先に「工場WiFiに接続」を実行してから開いてください。"
         echo "     （未接続でも照会は試みますが、タイムアウトする可能性があります）"
     fi
 

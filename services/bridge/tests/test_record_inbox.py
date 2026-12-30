@@ -131,3 +131,16 @@ def test_migration_adds_failed_status_to_pre_existing_db(tmp_path):
 
     r.init()  # 二重に呼んでも壊れない(冪等)
     assert r.count() == 1
+
+
+def test_ring_limit_preserves_pending_and_permanent_failure(tmp_path):
+    repo = _repo(tmp_path)
+    for event_id in ("sent", "pending", "failed"):
+        repo.insert_received(_evt(event_id=event_id))
+    repo.mark_sent(
+        "sent", mk_date_committed="20260610173000", sent_at_iso="2026-06-10T17:31:00+09:00"
+    )
+    repo.mark_failed("failed", failed_at_iso="2026-06-10T17:31:00+09:00", last_error="ORA-1")
+    assert repo.ring_evict(max_rows=1) == 1
+    assert repo.get("pending").status == "received"
+    assert repo.get("failed").status == "failed"

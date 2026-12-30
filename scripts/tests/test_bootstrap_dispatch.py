@@ -77,3 +77,21 @@ def test_leading_zeros_are_not_treated_as_octal(tmp_path):
                    env=dict(os.environ)).stdout.split()
     assert [os.path.basename(p) for p in out] == [
         "08-locale.sh", "09-time.sh", "10-japanese-input.sh"]
+
+
+def test_list_and_sourcing_do_not_touch_the_offline_kit(tmp_path):
+    # --list と source は点検も APT_CONFIG の設定もしない(キットが無い機械は従来どおり)
+    env = dict(os.environ, OFFLINE_KIT_RUN_DIR=str(tmp_path / "run"))
+    env.pop("APT_CONFIG", None)
+    out = run_bash(f'{SOURCE}; echo "[${{APT_CONFIG:-UNSET}}]"; main --list', env=env).stdout
+    assert "[UNSET]" in out
+    assert "10-japanese-input.sh" in out
+    assert not (tmp_path / "run").exists()
+
+
+def test_offline_gate_is_a_noop_without_a_kit(tmp_path):
+    env = dict(os.environ, OFFLINE_KIT_DIR=str(tmp_path / "none" / "offline"))
+    env.pop("APT_CONFIG", None)
+    proc = run_bash(f'{SOURCE}; bootstrap_offline_gate; echo "rc=$? [${{APT_CONFIG:-UNSET}}]"',
+                    env=env, check=False)
+    assert "rc=0 [UNSET]" in proc.stdout

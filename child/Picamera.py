@@ -4,6 +4,7 @@ Picamera.py - YOLO11n + IMX500 推論スクリプト
 """
 import numpy as np
 import cv2
+import uuid
 import time
 import os
 import sys
@@ -11,12 +12,14 @@ import shutil
 import threading
 import queue
 import csv
+import re
 import json
 import math
 import socket
 from functools import lru_cache
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from clock_sync import record_clock_token
 
 try:
     import spidev as _spidev
@@ -828,6 +831,7 @@ class SendLogger:
         self.patterns = []
         self.default_code = 0
         self.id_names = {}
+        self.table_name = ""
 
     def _reload_cfg(self, now):
         # 状態コード定義・ID名前は5秒キャッシュ（Web編集を反映）
@@ -838,9 +842,27 @@ class SendLogger:
 
     def update(self, now, st_states):
         """st_states: {(region_id, color): 'on'|'blink'|'off'}（st_change_prev_state）"""
+        token = record_clock_token(now)
+        if not token:
+            self.prev_codes.clear()
+            return
         self._reload_cfg(now)
+        try:
+            with open("/home/pi/send_target_config.json", encoding="utf-8") as f:
+                table = str(json.load(f).get("table_name", "") or "").strip().upper()
+        except FileNotFoundError:
+            if self.table_name:
+                return
+            table = ""
+        except (OSError, ValueError, AttributeError):
+            return
+        if table and not re.fullmatch(r"[A-Z][A-Z0-9_$#]{0,63}", table):
+            return
+        if table != self.table_name:
+            self.prev_codes.clear()
+        self.table_name = table
         # ローカル日付（YYYYMMDD）を区切りとし、1日ごとにファイルをローテーションする
-        window = time.strftime('%Y%m%d', time.localtime(now))
+        window = datetime.fromtimestamp(now, timezone(timedelta(hours=9))).strftime('%Y%m%d')
         if window != self.cur_window:
             # 日付が変わった → 新ファイル。全名前付きIDの初期状態を書き出すため
             # prev_codesをクリアし、以降の比較で初回行を必ず出力する。
@@ -868,20 +890,30 @@ class SendLogger:
             if rid in named:
                 per_id.setdefault(rid, {})[color] = state
 
-        ts = time.strftime('%Y%m%d%H%M%S', time.localtime(now))
+        ts = datetime.fromtimestamp(now, timezone(timedelta(hours=9))).strftime('%Y%m%d%H%M%S')
         rows = []
+        recorded_codes = {}
         for rid, parts in named.items():
             code = compute_status_code(per_id.get(rid, {}), self.patterns, self.default_code)
             if self.prev_codes.get(rid) != code:
                 # 日時, 名前1, 名前2, 名前3, 状態コード
-                rows.append([ts] + parts + [code])
-                self.prev_codes[rid] = code
+                rows.append([ts] + parts + [code, token, uuid.uuid4().hex] + ([self.table_name] if self.table_name else []))
+                recorded_codes[rid] = code
         if rows:
             try:
                 with open(self.cur_file, 'a', newline='', encoding='utf-8') as f:
                     writer = csv.writer(f)
                     for r in rows:
                         writer.writerow(r)
+                    f.flush()
+                    os.fsync(f.fileno())
+                directory_fd = os.open(SEND_LOG_DIR, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+                # A failed write must leave the transition eligible for retry.
+                self.prev_codes.update(recorded_codes)
             except Exception as e:
                 print(f"[SENDLOG] 送信用ログ書き込みエラー: {e}")
 

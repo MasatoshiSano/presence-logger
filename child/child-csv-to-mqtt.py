@@ -23,6 +23,7 @@ WATCH_DIR の *.csv を、全行ACK済みかつ読み取り前後でファイル
   DEVICE_ID=$(hostname)  WATCH_DIR=./outbox  ARCHIVE_DIR=./sent
   ACK_DB=./ack.db  POLL_SECONDS=5
 """
+import csv
 import hashlib
 import json
 import os
@@ -32,7 +33,7 @@ import sys
 import time
 from pathlib import Path
 
-from ack_delivery import AckSession, DeliveryStore, deliver_file
+from ack_delivery import AckSession, DeliveryStore, deliver_file, migrate_csv_history, read_history
 
 try:
     import paho.mqtt.client as mqtt
@@ -64,10 +65,13 @@ HEARTBEAT_SECONDS = float(os.environ.get("HEARTBEAT_SECONDS", "15"))
 
 def parse_line(line: str) -> dict | None:
     """CSV1行 -> record dict。不正な行は None(スキップ)。"""
-    parts = [p.strip() for p in line.strip().split(",")]
-    if len(parts) != 5 or not parts[0]:
+    try:
+        parts = [p.strip() for p in next(csv.reader([line], strict=True))]
+    except (csv.Error, StopIteration):
         return None
-    mk_date, sta1, sta2, sta3, t1 = parts
+    if len(parts) not in (5, 6, 7, 8) or not parts[0]:
+        return None
+    mk_date, sta1, sta2, sta3, t1 = parts[:5]
     if not _MK_DATE_RE.match(mk_date):
         return None
     try:
@@ -77,7 +81,7 @@ def parse_line(line: str) -> dict | None:
     event_id = hashlib.sha1(  # noqa: S324  非暗号用途(冪等キー)
         f"{DEVICE_ID}|{mk_date},{sta1},{sta2},{sta3},{t1_status}".encode()
     ).hexdigest()
-    return {
+    record = {
         "event_id": event_id,
         "mk_date": mk_date,
         "sta_no1": sta1,
@@ -87,6 +91,17 @@ def parse_line(line: str) -> dict | None:
         "device_id": DEVICE_ID,
         "schema_version": SCHEMA_VERSION,
     }
+    if len(parts) >= 6 and parts[5]:
+        record["clock_token"] = parts[5]
+    if len(parts) >= 7:
+        if not re.fullmatch(r"[0-9a-f]{32}", parts[6]):
+            return None
+        record["event_id"] = parts[6]
+    if len(parts) == 8:
+        if not re.fullmatch(r"[A-Z][A-Z0-9_$#]{0,63}", parts[7]):
+            return None
+        record["table_name"] = parts[7]
+    return record
 
 
 def _choose_target(source: Path, archive_dir: Path) -> Path:
@@ -167,19 +182,55 @@ def main() -> int:
     # AckSessionがon_connect/on_subscribe/on_disconnect/on_messageを握るので、
     # connect前に組み立てる(SUBACK受信までtransport.send()はpublishしない)。
     store = DeliveryStore(ACK_DB, f"{MQTT_HOST}:{MQTT_PORT}/{TOPIC}")
-    transport = AckSession(client, TOPIC, store)
-    client.connect(MQTT_HOST, MQTT_PORT, keepalive=30)
+    if os.environ.get("PRESENCE_ACK_MODE", "device") == "device":
+        transport = AckSession(client, TOPIC, store, target_device=DEVICE_ID)
+    else:
+        transport = AckSession(client, TOPIC, store)
+    # Publish online on every successful reconnect, after AckSession subscribes.
+    ack_on_connect = client.on_connect
+
+    def _on_connect(connected_client, userdata, flags, rc):
+        ack_on_connect(connected_client, userdata, flags, rc)
+        if rc == 0:
+            connected_client.publish(STATUS_TOPIC, "online", qos=1, retain=True)
+
+    client.on_connect = _on_connect
+    client.connect_async(MQTT_HOST, MQTT_PORT, keepalive=30)
     client.loop_start()
-    # 接続直後に online を retained で通知（監視TUIが後から購読しても分かる）。
-    client.publish(STATUS_TOPIC, "online", qos=1, retain=True)
     print(f"child-csv-to-mqtt: {MQTT_HOST}:{MQTT_PORT} {TOPIC} device={DEVICE_ID}", flush=True)
     start = time.monotonic()
     last_hb = 0.0
     try:
         while True:
-            for path in sorted(WATCH_DIR.glob("*.csv")):
+            # The budget covers the entire directory, rather than every CSV.
+            deadline = time.monotonic() + min(CYCLE_SECONDS, HEARTBEAT_SECONDS / 2)
+            # A malformed or unreadable history must never become a new empty history.
+            try:
+                history_path = Path(os.environ.get(
+                    "SEND_TARGET_STATE_PATH", str(WATCH_DIR.parent / "send_target_state.json")
+                ))
+                history = read_history(history_path)
+                paths = sorted(p for p in WATCH_DIR.glob("*.csv") if not p.name.startswith("."))
+                excluded = {
+                    path: migrate_csv_history(path, store, parse_line, history) for path in paths
+                }
+            except (OSError, ValueError) as exc:
+                print(f"配送履歴/CSV読取失敗: {exc}", flush=True)
+                time.sleep(POLL_SECONDS)
+                continue
+            for path in paths:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
                 print(f"処理: {path.name}", flush=True)
-                result = deliver_file(path, transport, parse_line, max_seconds=CYCLE_SECONDS)
+                try:
+                    result = deliver_file(
+                        path, transport, parse_line, max_seconds=remaining,
+                        excluded_lines=excluded[path],
+                    )
+                except (OSError, ValueError) as exc:
+                    print(f"CSV読取/配送失敗: {path.name}: {exc}", flush=True)
+                    continue
                 print(format_summary(path.name, result), flush=True)
                 target = archive_to_destination(path, result, store, ARCHIVE_DIR, NACKED_DIR)
                 if target is None:

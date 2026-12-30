@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>フリート管理</title>
+<title>フリート監視</title>
 <style>
   :root { color-scheme: light dark; }
   body { font-family: system-ui, "Hiragino Sans", "Noto Sans JP", sans-serif;
@@ -14,59 +14,88 @@
   td { padding: 8px; border-bottom: 1px solid #eee; vertical-align: top; }
   code, .mac { font-family: ui-monospace, monospace; font-size: 12px; }
   .warn { background: #fdeaea; border: 1px solid #d66; padding: 12px; border-radius: 4px; }
-  .step { border: 1px solid #ccc; border-radius: 4px; padding: 12px; margin-bottom: 8px; }
-  .step.done { border-color: #2f7a4f; }
-  .step.failed { border-color: #a13d5c; }
+  .caution { background: #fff7d6; border: 1px solid #d6b84a; padding: 12px; border-radius: 4px;
+             margin-top: 8px; }
+  .panel { border: 1px solid #ccc; border-radius: 4px; padding: 12px 16px; margin-top: 16px; }
+  .panel h3 { font-size: 16px; margin: 0 0 8px; }
+  .panel h4 { font-size: 13px; margin: 12px 0 2px; }
+  .panel ul { margin: 0; padding-left: 20px; }
+  .panel .lead { font-weight: bold; }
+  .panel .actions { margin-top: 16px; display: flex; gap: 12px; }
+  .ok { color: #2f7a4f; }
   button { font: inherit; padding: 6px 14px; cursor: pointer; }
-  pre { background: #f4f4f4; padding: 8px; overflow-x: auto; font-size: 12px;
-        white-space: pre-wrap; }
   .target { font-size: 12px; color: #666; }
   .dim { opacity: .55; }
-  label { display: block; margin: 12px 0 8px; }
-  input[type="text"] { font: inherit; padding: 4px 8px; }
   .err { color: #a13d5c; }
-  #migrate-children { list-style: none; padding: 0; margin: 0; }
-  #migrate-children li { display: flex; gap: 12px; align-items: center;
-                         padding: 8px 0; border-bottom: 1px solid #eee; }
+  #stale-banner { background: #b3261e; color: #fff; padding: 12px 16px; border-radius: 4px;
+                  font-weight: bold; margin-bottom: 16px; }
+  #version { position: fixed; right: 8px; bottom: 6px; font-size: 11px; color: #888; }
+  .choices { list-style: none; padding-left: 0; }
+  .choices li { margin: 4px 0; }
 </style>
 
-<h1>フリート管理</h1>
-<p class="target">この画面は子へ SSH+sudo できます。127.0.0.1 のみで待ち受けています。</p>
+<div id="stale-banner" hidden>サーバーが古い版です。フリート監視を再起動してください</div>
+<h1>フリート監視</h1>
+<p class="target">子ラズパイの状況を見る画面です。127.0.0.1 のみで待ち受けています。
+子を足すときは、デスクトップの「子をこのハブへ付ける」を使ってください(この画面では足せません)。</p>
 
 <div id="dups"></div>
+<div id="unchecked"></div>
 
 <h2>接続中の子</h2>
 <table id="children"><thead><tr>
   <th>MAC</th><th>IP</th><th>ホスト名</th><th>picamera</th><th>web</th>
-  <th>モデル</th><th>readiness</th><th>STA_NO</th>
+  <th>モデル</th><th>readiness</th><th>STA_NO</th><th></th>
 </tr></thead><tbody></tbody></table>
+<p id="remove-msg"></p>
+<div id="remove-panel"></div>
 
-<h2>未登録の端末</h2>
-<div id="candidates"></div>
+<h2>名簿に無い端末</h2>
+<div id="unregistered"></div>
 
-<h2>他のハブから引き継ぐ</h2>
-<p class="target">ターミナルの「子をこのハブへ付ける」でも同じことができます。AP のパスワードはこの画面には出しません。</p>
-<p class="target">旧親が同じ工場網でまだ動いているときだけ、下の一覧を使います。旧親が無い・別工場で子のSDをクローンしたときは、デスクトップの「子SDをこのハブ用にする」で鍵と AP を書いてから起動し、上の未登録から「名前と局番号を残して取り込む」を押してください。同じハブへのクローン増設だけが登録ウィザード（局番号を空にする）です。</p>
-<div id="migrate-status"></div>
-<label>旧ハブ（工場網のホスト名または IP）
-  <input type="text" id="old-host" size="28" autocomplete="off">
-</label>
-<button type="button" id="migrate-list">子機一覧を取る</button>
-<p id="migrate-msg"></p>
-<ul id="migrate-children"></ul>
+<h2>外した子</h2>
+<div id="hidden"></div>
+<div id="version"></div>
 
 <script>
 'use strict';
 
-// このページに来る値(ホスト名・STA_NO・コマンド出力)は *子から* 来る。
+// このページに来る値(ホスト名・STA_NO)は *子から* 来る。
 // 子の web_server は認証が無く、APに繋がる者が /set_id_names を書き換えられるため、
 // 表示は必ず textContent で行い、innerHTML に値を差し込まない。
-// ここで XSS が通ると、この画面から /api/step 経由で全子への SSH+sudo に到達する。
 
 let VIEW = null;
-let WIZARD_ACTIVE = false;
+let PANEL_OPEN = false;   // 確認画面を開いている間は自動更新で消さない
 
 const CSRF_HEADER = 'X-Fleet-UI';
+
+// このページを配ったときのコードの版。サーバーが置き換える。置き換わっていない(=古いサーバー)
+// ときは版不明として、古い版の扱いにする。
+const PAGE_VERSION = '__PAGE_VERSION__';
+const STALE_TEXT = 'サーバーが古い版です。フリート監視を再起動してください';
+
+// サーバーが古い版か。外すボタンを止める根拠。
+//  - /api/fleet に版が無い(版を出さない古いサーバー)
+//  - サーバーが読み込んだコードと、ディスク上のコードが違う
+//  - この画面の版と、サーバーが読み込んだコードの版が違う(版不明も含む)
+function isStale() {
+  const sv = VIEW && VIEW.server;
+  if (!sv) return true;
+  if (sv.stale || sv.version !== sv.disk_version) return true;
+  if (PAGE_VERSION.indexOf('__') === 0 || PAGE_VERSION !== sv.version) return true;
+  return false;
+}
+
+function renderVersion() {
+  const banner = document.getElementById('stale-banner');
+  const v = document.getElementById('version');
+  const sv = VIEW && VIEW.server;
+  banner.hidden = !isStale();
+  banner.textContent = STALE_TEXT;
+  v.textContent = sv
+    ? `版 ${sv.git ? sv.git + ' / ' : ''}${sv.version} · 起動 ${sv.started_at}`
+    : '版: 不明(古いサーバー)';
+}
 
 function el(tag, text, cls) {
   const e = document.createElement(tag);
@@ -81,6 +110,19 @@ async function load() {
   const r = await fetch('/api/fleet');
   VIEW = await r.json();
   render();
+}
+
+async function post(path, body) {
+  try {
+    const r = await fetch(path, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', [CSRF_HEADER]: '1'},
+      body: JSON.stringify(body),
+    });
+    return await r.json();
+  } catch (e) {
+    return {ok: false, message: '通信に失敗しました: ' + e};
+  }
 }
 
 function staCell(idNames) {
@@ -107,6 +149,14 @@ function renderChildren() {
     tr.appendChild(el('td', c.model || '-'));
     tr.appendChild(el('td', c.ready || '-'));
     tr.appendChild(staCell(c.id_names));
+    const act = el('td');
+    if (c.entry) {
+      const btn = el('button', '外す…');
+      btn.onclick = () => openRemove(c.entry, btn);
+      if (isStale()) { btn.disabled = true; btn.title = STALE_TEXT; }
+      act.appendChild(btn);
+    }
+    tr.appendChild(act);
     if (c.kind === 'unresolved' || c.kind === 'unverified') tr.classList.add('dim');
     tb.appendChild(tr);
   }
@@ -117,11 +167,9 @@ function renderDuplicates() {
   clear(d);
   if (!VIEW.duplicates.length) return;
   const box = el('div', null, 'warn');
-  const b = el('b', 'STA_NO が重複しています。');
-  box.appendChild(b);
+  box.appendChild(el('b', '局番号が重なっています。'));
   box.appendChild(document.createTextNode(
-    ' Oracle の MERGE キーは device_id を含まないため、同時刻・同ステータスの' +
-    'レコードが無警告で欠落します。'));
+    ' 重なった子の記録は黙って欠けます(Oracle の MERGE キーに device_id が含まれないため)。'));
   for (const x of VIEW.duplicates) {
     box.appendChild(document.createElement('br'));
     box.appendChild(document.createTextNode(
@@ -130,280 +178,141 @@ function renderDuplicates() {
   d.appendChild(box);
 }
 
-function renderCandidates() {
-  const box = document.getElementById('candidates');
+function renderUnchecked() {
+  const d = document.getElementById('unchecked');
+  clear(d);
+  if (!VIEW.unchecked_count) return;
+  d.appendChild(el(
+    'div',
+    VIEW.unchecked_count + ' 台は局番号を確かめられていません(届かない、または読めない)。' +
+    '重なりが無いとは言い切れません。',
+    'caution'
+  ));
+}
+
+function renderUnregistered() {
+  const box = document.getElementById('unregistered');
   clear(box);
-  if (VIEW.blocked_reason) {
-    box.appendChild(el('div', VIEW.blocked_reason, 'warn'));
-    return;
+  const n = VIEW.unregistered_count || 0;
+  if (!n) { box.textContent = '名簿に無い端末はありません。'; return; }
+  box.textContent = 'AP に名簿に無い端末が ' + n + ' 台います。' +
+    '付けるときはデスクトップの「子をこのハブへ付ける」を使ってください。';
+}
+
+function renderHidden() {
+  const box = document.getElementById('hidden');
+  clear(box);
+  const items = VIEW.hidden || [];
+  if (!items.length) { box.textContent = '外した子はありません。'; return; }
+  box.appendChild(el('p',
+    '外した子も止まっていません。記録は届き続けています(画面に出ないだけです)。', 'target'));
+  const ul = el('ul');
+  for (const h of items) {
+    ul.appendChild(el('li', `${h.entry}(監視での名前: ${h.device_id})` +
+      (h.hidden_at ? ' — ' + h.hidden_at : '')));
   }
-  if (!VIEW.candidates.length) {
-    box.textContent = '未登録の端末はありません。';
-    return;
-  }
-  for (const c of VIEW.candidates) {
-    const div = el('div', null, 'step');
-    const t = el('div', null, 'target');
-    t.appendChild(document.createTextNode('MAC '));
-    t.appendChild(el('span', c.mac, 'mac'));
-    t.appendChild(document.createTextNode(' / IP '));
-    t.appendChild(el('span', c.ip, 'mac'));
-    if (c.hostname) {
-      t.appendChild(document.createTextNode(' / '));
-      t.appendChild(el('span', c.hostname));
-    }
-    div.appendChild(t);
-    if (c.ssh_ok) {
-      const keep = el('button', '名前と局番号を残して取り込む');
-      keep.onclick = () => adoptCandidate(c, div);
-      div.appendChild(keep);
-      const clone = el('button', 'クローンとして新規登録');
-      clone.onclick = () => startWizard(c);
-      div.appendChild(clone);
-    } else {
-      div.appendChild(el(
-        'p',
-        'このハブの鍵では SSH できません。旧親が工場網にいるなら下の引き継ぎ。旧親が無い・別工場なら、クローンした子SDを「子SDをこのハブ用にする」で書いてから起動してください。',
-        'target'
-      ));
-      const clone = el('button', 'クローンとして新規登録');
-      clone.onclick = () => startWizard(c);
-      div.appendChild(clone);
-    }
-    box.appendChild(div);
-  }
+  box.appendChild(ul);
 }
 
 function render() {
+  renderVersion();
   renderChildren();
   renderDuplicates();
-  if (!WIZARD_ACTIVE) renderCandidates();
-  renderMigrateStatus();
+  renderUnchecked();
+  renderUnregistered();
+  renderHidden();
 }
 
-function migrateView() {
-  return VIEW && VIEW.migrate ? VIEW.migrate : {};
+function setRemoveMsg(text, isOk) {
+  const m = document.getElementById('remove-msg');
+  clear(m);
+  if (text) m.appendChild(el('span', text, isOk ? 'ok' : 'err'));
 }
 
-function renderMigrateStatus() {
-  const box = document.getElementById('migrate-status');
-  clear(box);
-  const m = migrateView();
-  if (m.ap_ssid) {
-    box.appendChild(el('p', 'このハブの AP: ' + m.ap_ssid));
-  }
-  if (m.has_psk === false) {
-    box.appendChild(el(
-      'div',
-      'このハブの AP パスワードが読めません。.kit/ap-join.env が必要です（ハブ初期設定が書きます）。パスワード自体はこの画面には出しません。',
-      'warn'
-    ));
-  }
-  if (m.pubkey) {
-    box.appendChild(el('p', '先に、旧ハブへこのハブの公開鍵を1回入れてください。'));
-    box.appendChild(el('pre', m.pubkey));
-    const cmd = el('p');
-    cmd.appendChild(document.createTextNode('このハブから: '));
-    cmd.appendChild(el('code', copyIdCommand()));
-    box.appendChild(cmd);
-  } else {
-    box.appendChild(el(
-      'div',
-      'このハブに SSH 公開鍵がありません。ssh-keygen -t ed25519 を実行してください。',
-      'warn'
-    ));
-  }
+function closePanel() {
+  PANEL_OPEN = false;
+  clear(document.getElementById('remove-panel'));
 }
 
-function copyIdCommand() {
-  const host = (document.getElementById('old-host').value || '').trim() || '旧ハブのアドレス';
-  return 'ssh-copy-id -i ~/.ssh/id_ed25519.pub pi@' + host;
-}
-
-function setMigrateMsg(text, isError) {
-  const msg = document.getElementById('migrate-msg');
-  clear(msg);
-  if (!text) return;
-  msg.appendChild(el(isError ? 'span' : 'span', text, isError ? 'err' : null));
-}
-
-async function listRemoteChildren() {
-  const host = document.getElementById('old-host').value;
-  const list = document.getElementById('migrate-children');
-  clear(list);
-  setMigrateMsg('旧ハブへ問い合わせています…', false);
-  let res;
-  try {
-    const r = await fetch('/api/migrate/list', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json', [CSRF_HEADER]: '1'},
-      body: JSON.stringify({old_host: host}),
-    });
-    res = await r.json();
-  } catch (e) {
-    res = {ok: false, message: '通信に失敗しました: ' + e};
-  }
-  if (!res.ok) {
-    setMigrateMsg(res.message || '子機一覧を取れませんでした', true);
-    return;
-  }
-  const children = res.children || [];
-  setMigrateMsg(res.message || (children.length + ' 台'), false);
-  if (!children.length) {
-    list.appendChild(el('li', '旧ハブの一覧は空です。'));
-    return;
-  }
-  for (const c of children) {
-    const li = document.createElement('li');
-    li.appendChild(el('span', c.entry || c.name || '?'));
-    const btn = el('button', 'このハブへ移す');
-    btn.onclick = () => takeRemoteChild(c, btn, li);
-    li.appendChild(btn);
-    list.appendChild(li);
-  }
-}
-
-async function takeRemoteChild(child, btn, li) {
-  const entry = child.entry || '';
-  if (!confirm(
-    entry + ' をこのハブの AP に切り替えます。旧ハブの一覧からは外します。' +
-    'ホスト名と局番号はそのままです。続けますか？'
-  )) return;
-  const host = document.getElementById('old-host').value;
-  const label = btn.textContent;
+async function openRemove(entry, btn) {
+  setRemoveMsg('', true);
   btn.disabled = true;
-  btn.textContent = '移しています…（数分かかることがあります）';
-  let res;
-  try {
-    const r = await fetch('/api/migrate/take', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json', [CSRF_HEADER]: '1'},
-      body: JSON.stringify({old_host: host, entry: entry}),
-    });
-    res = await r.json();
-  } catch (e) {
-    res = {ok: false, message: '通信に失敗しました: ' + e};
-  }
-  if (!res.ok) {
-    setMigrateMsg(res.message || '引き継ぎに失敗しました', true);
-    if (res.output) {
-      const msg = document.getElementById('migrate-msg');
-      msg.appendChild(el('pre', res.output));
-    }
-    btn.disabled = false;
-    btn.textContent = label;
-    return;
-  }
-  setMigrateMsg(res.message || '移しました', false);
-  li.remove();
-  load();
-}
-
-function bindMigrateForm() {
-  const input = document.getElementById('old-host');
-  input.addEventListener('input', () => {
-    renderMigrateStatus();
-    setMigrateMsg('', false);
-  });
-  document.getElementById('migrate-list').onclick = listRemoteChildren;
-}
-
-async function adoptCandidate(cand, div) {
-  if (!confirm(
-    (cand.hostname ? cand.hostname + ' を' : 'この端末を') +
-    'ホスト名と局番号そのままで取り込みます。クローン増設（改名）ではありません。続けますか？'
-  )) return;
-  WIZARD_ACTIVE = true;
-  const btns = div.querySelectorAll('button');
-  btns.forEach((b) => { b.disabled = true; });
-  let res;
-  try {
-    const r = await fetch('/api/adopt', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json', [CSRF_HEADER]: '1'},
-      body: JSON.stringify({ip: cand.ip, mac: cand.mac}),
-    });
-    res = await r.json();
-  } catch (e) {
-    res = {ok: false, message: '通信に失敗しました: ' + e};
-  }
-  div.className = 'step ' + (res.ok ? 'done' : 'failed');
-  const out = el('div');
-  out.appendChild(el('b', res.ok ? 'OK' : '失敗'));
-  out.appendChild(document.createTextNode(' ' + (res.message || '')));
-  if (res.output) out.appendChild(el('pre', res.output));
-  div.appendChild(out);
-  if (res.ok) { WIZARD_ACTIVE = false; load(); }
-  else {
-    btns.forEach((b) => { b.disabled = false; });
-    WIZARD_ACTIVE = false;
-  }
-}
-
-function startWizard(cand) {
-  WIZARD_ACTIVE = true;   // 自動更新を止める(DOMを作り直すと入力と結果が消えるため)
-  const box = document.getElementById('candidates');
-  clear(box);
-
-  const t = el('div', null, 'target');
-  t.appendChild(document.createTextNode('登録中の端末 — MAC '));
-  t.appendChild(el('span', cand.mac, 'mac'));
-  t.appendChild(document.createTextNode(' / IP '));
-  t.appendChild(el('span', cand.ip, 'mac'));
-  box.appendChild(t);
-
-  const p = el('p');
-  p.appendChild(document.createTextNode('新しいホスト名: '));
-  const input = document.createElement('input');
-  input.id = 'newname';
-  input.size = 20;
-  input.value = VIEW.suggested_hostname;   // 属性に埋め込まず代入する
-  p.appendChild(input);
-  box.appendChild(p);
-
-  for (const s of VIEW.steps) {
-    const div = el('div', null, 'step');
-    div.id = 'step-' + s.id;
-    const btn = el('button', s.label);
-    btn.onclick = () => runStep(s.id, cand, div, btn);
-    div.appendChild(btn);
-    box.appendChild(div);
-  }
-}
-
-async function runStep(id, cand, div, btn) {
-  if (id === 'rename' &&
-      !confirm('子を再起動します。記録が一時的に止まります。続けますか？')) return;
-  const label = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = label + ' … 実行中';
-  let res;
-  try {
-    const r = await fetch('/api/step', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json', [CSRF_HEADER]: '1'},
-      body: JSON.stringify({
-        step: id, ip: cand.ip, mac: cand.mac,
-        hostname: document.getElementById('newname').value,
-      }),
-    });
-    res = await r.json();
-  } catch (e) {
-    res = {ok: false, message: '通信に失敗しました: ' + e};
-  }
-  div.className = 'step ' + (res.ok ? 'done' : 'failed');
-  const out = el('div');
-  out.appendChild(el('b', res.ok ? 'OK' : '失敗'));
-  out.appendChild(document.createTextNode(' ' + (res.message || '')));
-  if (res.output) out.appendChild(el('pre', res.output));
-  div.appendChild(out);
+  const pv = await post('/api/remove/preview', {entry: entry});
   btn.disabled = false;
-  btn.textContent = label;
-  if (res.ok && id === 'inventory') { WIZARD_ACTIVE = false; load(); }
+  if (!pv.ok) { setRemoveMsg(pv.message || '確認画面を作れませんでした', false); return; }
+
+  PANEL_OPEN = true;
+  const box = document.getElementById('remove-panel');
+  clear(box);
+  const panel = el('div', null, 'panel');
+  panel.appendChild(el('h3', pv.headline));
+  panel.appendChild(el('p', pv.lead, 'lead'));
+  for (const [name, lines] of Object.entries(pv.sections)) {
+    panel.appendChild(el('h4', name));
+    const ul = el('ul');
+    for (const t of lines) ul.appendChild(el('li', t));
+    panel.appendChild(ul);
+  }
+  // 監視での名前: 決まっていないとき(choose)は人が選ぶ。自動では決めない。
+  let chosen = pv.device_id;       // null のあいだは「外す」を押せない
+  let ack = false;                 // 記録が無い/確かめられない子として外す了承
+  const actions = el('div', null, 'actions');
+  const go = el('button', '外す');
+  const cancel = el('button', 'やめる');
+  const refresh = () => {
+    const needAck = (pv.status === 'no_record' || pv.status === 'unchecked') ||
+                    (pv.status === 'choose' && chosen === pv.guessed);
+    go.disabled = !chosen || (needAck && !ack) || isStale();
+  };
+  if (pv.status === 'choose') {
+    panel.appendChild(el('h4', '監視での名前を選んでください'));
+    const ul = el('ul', null, 'choices');
+    for (const c of pv.candidates) {
+      const li = el('li');
+      const r = document.createElement('input');
+      r.type = 'radio'; r.name = 'did'; r.value = c.device_id;
+      r.onchange = () => { chosen = c.device_id; ack = false; refresh(); };
+      const lab = el('label', ` ${c.device_id}(記録 ${c.records} 件)`);
+      lab.prepend(r);
+      li.appendChild(lab);
+      ul.appendChild(li);
+    }
+    const li0 = el('li');
+    const r0 = document.createElement('input');
+    r0.type = 'radio'; r0.name = 'did'; r0.value = pv.guessed;
+    r0.onchange = () => { chosen = pv.guessed; ack = false; refresh(); };
+    const lab0 = el('label', ` どれでもない(記録がまだ無い子として「${pv.guessed}」で外す)`);
+    lab0.prepend(r0);
+    li0.appendChild(lab0);
+    ul.appendChild(li0);
+    panel.appendChild(ul);
+    chosen = null;
+  }
+  if (pv.needs_ack || pv.status === 'choose') {
+    const lab = el('label', ` 記録がまだ無い(または確かめられない)子として外すことを了承します`);
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.onchange = () => { ack = cb.checked; refresh(); };
+    lab.prepend(cb);
+    panel.appendChild(lab);
+  }
+  cancel.onclick = closePanel;
+  go.onclick = async () => {
+    go.disabled = true; cancel.disabled = true;
+    const res = await post('/api/remove',
+      {entry: pv.entry, device_id: chosen, acknowledge_no_record: ack});
+    setRemoveMsg((res.ok ? 'OK: ' : '失敗: ') + (res.message || ''), res.ok);
+    closePanel();
+    load();
+  };
+  refresh();
+  actions.appendChild(go);
+  actions.appendChild(cancel);
+  panel.appendChild(actions);
+  box.appendChild(panel);
 }
 
-// 一覧は定期更新する。ウィザードを開いている間は止める。
-bindMigrateForm();
-setInterval(() => { if (!WIZARD_ACTIVE) load(); }, 15000);
+// 一覧は定期更新する。確認画面を開いている間は止める。
+setInterval(() => { if (!PANEL_OPEN) load(); }, 15000);
 load();
 </script>

@@ -81,3 +81,30 @@ def test_sync_loss_resets_baseline():
         tw.poll()
     assert tw.is_synced is False
     assert tw.baseline is None
+
+
+def test_successful_recheck_never_publishes_temporary_unverified(monkeypatch):
+    from types import SimpleNamespace
+
+    from services.bridge.src.time_watcher import TimeWatcher
+
+    watcher = TimeWatcher(command="timedatectl")
+    states = []
+    def run(*args, **kwargs):
+        states.append(watcher.is_verified)
+        return SimpleNamespace(stdout="yes", returncode=0)
+    monkeypatch.setattr("services.bridge.src.time_watcher.subprocess.run", run)
+    watcher.poll()
+    watcher.poll()
+    assert states == [False, True]
+    assert watcher.is_verified
+
+
+def test_container_uses_host_dbus_when_timedatectl_fails():
+    watcher = TimeWatcher(command="timedatectl show -p NTPSynchronized --value")
+    failed = subprocess.CompletedProcess([], 1, "", "no systemd")
+    with patch("subprocess.run", side_effect=[failed, subprocess.CompletedProcess([], 0, "b true\n", ""), failed, subprocess.CompletedProcess([], 0, "b false\n", "")]):
+        watcher.poll()
+        assert watcher.is_verified and watcher.is_synced
+        watcher.poll()
+        assert not watcher.is_verified and not watcher.is_synced

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # verify_himereap_oracle.sh
-# One-shot verification: switch Wi-Fi to HIME-H-REAP, exercise the
-# oracle-jdbc sidecar against HHC001, restore UFI_103134.
+# One-shot verification: switch Wi-Fi to the factory Wi-Fi (FACTORY_SSID in site.env), exercise the
+# oracle-jdbc sidecar against the Oracle service in profiles.yaml, restore the home Wi-Fi.
 #
 # Designed to be safe even if the calling shell or Claude Code session dies
 # mid-flight: the `trap cleanup EXIT` reliably restores the home Wi-Fi
-# (UFI_103134) so the Pi never gets stranded on the corporate closed network.
+# (HOME_SSID in site.env) so the Pi never gets stranded on the corporate closed network.
 #
 # All log lines are appended to /tmp/verify-himereap-oracle-<ts>.log so the
 # result is inspectable after the network round-trip, even if stdout was lost.
@@ -26,18 +26,42 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# 拠点ごとの名前(工場WiFi・元のWiFi)は site.env が唯一の出どころ。
+# PROFILE_NAME / HOME_PROFILE を環境変数で渡せばそちらが優先。どちらも取れなければ
+# 既定名に落とさず止める。
+# shellcheck source=scripts/lib/site-names.sh
+source "$REPO_DIR/scripts/lib/site-names.sh"
+_SITE_ENV="${PRESENCE_SITE_ENV:-$REPO_DIR/site.env}"
+site_names_load "$_SITE_ENV" || true   # FACTORY_IF / AP_IF も読む(環境変数の指定が最優先)
+if [[ -z "${PROFILE_NAME:-}" ]]; then
+    site_names_require_factory "$_SITE_ENV" "${PROFILES_YAML:-/etc/presence-logger/profiles.yaml}" || exit 1
+    PROFILE_NAME="$FACTORY_SSID"
+fi
+if [[ -z "${HOME_PROFILE:-}" ]]; then
+    HOME_PROFILE="$(site_env_value "$_SITE_ENV" HOME_SSID)"
+    if [[ -z "$HOME_PROFILE" ]]; then
+        echo "FAIL: 元のWiFi名を決められません。site.env に HOME_SSID を書くか、HOME_PROFILE=<接続名> を付けてください ($_SITE_ENV)" >&2
+        exit 1
+    fi
+fi
+
+# 工場網に使う無線は名前(wlan0/wlan1)でなく、ドライバ(内蔵 brcmfmac)で決める。
+# 見つからなければここで止まる(別の無線へ黙って落とさない)。
+# shellcheck source=scripts/lib/wifi-role.sh
+source "$REPO_DIR/scripts/lib/wifi-role.sh"
+FACTORY_IF="$(wifi_role_factory)" || exit 1
+wifi_role_show "$FACTORY_IF" "" >&2
 TS="$(date +%Y%m%dT%H%M%S)"
 LOG="/tmp/verify-himereap-oracle-${TS}.log"
 
 # The profile to verify is the SSID key in /etc/presence-logger/profiles.yaml.
 # Override with PROFILE_NAME=<ssid> for a different site.
-PROFILE_NAME="${PROFILE_NAME:-HIME-H-REAP}"
 PROFILES_YAML="${PROFILES_YAML:-/etc/presence-logger/profiles.yaml}"
 SECRETS_ENV="${SECRETS_ENV:-/etc/presence-logger/secrets.env}"
 
 # The home/dev Wi-Fi profile to restore on EXIT. Not stored in profiles.yaml
 # because it's a developer-machine concern, not a site config.
-HOME_PROFILE="${HOME_PROFILE:-UFI_103134}"
 TMP_PROFILE="${TMP_PROFILE:-${PROFILE_NAME}-verify}"
 
 # All other values are pulled from profiles.yaml below. Override knobs:
@@ -157,7 +181,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-log "== presence-logger HIME-H-REAP verification =="
+log "== presence-logger $PROFILE_NAME verification =="
 log "repo: $REPO_DIR"
 log "home profile: $HOME_PROFILE  (must already exist)"
 log "tmp profile : $TMP_PROFILE"
@@ -172,12 +196,12 @@ log "step 1: iw reg set JP"
 iw reg set JP >>"$LOG" 2>&1 || { log "FAIL: iw reg set JP"; exit 2; }
 sleep 2
 
-# 2. (Re)create the HIME-H-REAP nmcli profile with the static-IP shape.
+# 2. (Re)create the factory Wi-Fi nmcli profile with the static-IP shape.
 log "step 2: nmcli connection (re)create $TMP_PROFILE"
 if nmcli -t -f NAME connection show | grep -Fxq "$TMP_PROFILE"; then
     nmcli connection delete "$TMP_PROFILE" >>"$LOG" 2>&1 || true
 fi
-nmcli connection add type wifi con-name "$TMP_PROFILE" ifname wlan0 \
+nmcli connection add type wifi con-name "$TMP_PROFILE" ifname "$FACTORY_IF" \
     ssid "$HIME_SSID" \
     802-11-wireless.hidden yes \
     802-11-wireless-security.key-mgmt wpa-psk \
@@ -190,7 +214,7 @@ nmcli connection add type wifi con-name "$TMP_PROFILE" ifname wlan0 \
     connection.autoconnect no >>"$LOG" 2>&1 \
     || { log "FAIL: nmcli connection add"; exit 2; }
 
-# 3. Switch to HIME-H-REAP.
+# 3. Switch to the factory Wi-Fi.
 log "step 3: nmcli connection up $TMP_PROFILE"
 if ! nmcli connection up "$TMP_PROFILE" >>"$LOG" 2>&1; then
     log "FAIL: could not bring $TMP_PROFILE up (signal? PSK? regdomain?)"
@@ -199,8 +223,8 @@ fi
 sleep 4
 # dual-WiFi構成では wlan1 が常時 presence-hub AP として「active」に見えるため、
 # `nmcli dev wifi` の先頭yes行を拾うと AP を誤検出し、正しく工場網へ繋がっていても
-# 必ずここで exit 2 になる。工場網は wlan0 固定なので wlan0 の ESSID だけを見る。
-ACTUAL_SSID="$(iwgetid -r "${IFNAME:-wlan0}" 2>/dev/null)"
+# 必ずここで exit 2 になる。工場網は工場側(内蔵)の無線だけなので、その ESSID だけを見る。
+ACTUAL_SSID="$(iwgetid -r "$FACTORY_IF" 2>/dev/null)"
 log "active SSID after switch: $ACTUAL_SSID"
 if [[ "$ACTUAL_SSID" != "$HIME_SSID" ]]; then
     log "FAIL: expected SSID=$HIME_SSID, got $ACTUAL_SSID"
@@ -245,7 +269,7 @@ log "step 7: POST /merge to $SIDECAR_IN (inside $CONTAINER)"
 # We use a *stable sentinel* timestamp + station triple (999/998/997) so the
 # MERGE is idempotent across runs: first invocation inserts the row, every
 # subsequent run hits WHEN MATCHED (rows_affected=0) without polluting
-# HHC001 with new rows. Override MK_DATE / STA_NO* via env if needed.
+# the Oracle service with new rows. Override MK_DATE / STA_NO* via env if needed.
 MK_DATE="${MK_DATE:-20990101000002}"
 SMOKE_STA1="${SMOKE_STA1:-${PCFG[sta_no1]}}"
 SMOKE_STA2="${SMOKE_STA2:-${PCFG[sta_no2]}}"
@@ -291,6 +315,6 @@ if [[ "$ROWS_AFFECTED" != "1" && "$ROWS_AFFECTED" != "0" ]]; then
     exit 1
 fi
 
-log "SUCCESS: HIME-H-REAP -> oracle-jdbc -> HHC001 MERGE confirmed"
-# trap cleanup restores UFI_103134 on exit.
+log "SUCCESS: $PROFILE_NAME -> oracle-jdbc -> ${PCFG[oracle_service]} MERGE confirmed"
+# trap cleanup restores the home Wi-Fi on exit.
 exit 0

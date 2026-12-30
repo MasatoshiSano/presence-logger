@@ -15,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from fleet_ui import child_reset_remote
 from fleet_ui.discovery import current_ap_dev, parse_neigh, run_cmd
 from fleet_ui.hostname import validate_hostname
 from fleet_ui.send_target import align_send_target, load_ap_gw_ip
@@ -71,6 +72,37 @@ def stop_publisher(ip: str, *, runner: Callable[[list[str]], str] = run_cmd) -> 
         lambda: _ssh(ip, "sudo systemctl stop child-csv-to-mqtt.service", runner),
         "送信を停止しました",
     )
+
+
+def _reset_send(ip: str, runner: Callable[..., str]):
+    """子のリセット用の send(このハブから直接 SSH)。標準入力に child_reset.py の本文を流す。
+
+    既定の run_cmd は標準入力を受けられず 10 秒で切れるので、標準入力対応の実行に差し替える。
+    受けられない runner に標準入力を黙って落とさせない(空を返す = 番兵が無い = 失敗)。"""
+    use = child_reset_remote.run_cmd_stdin if runner is run_cmd else runner
+
+    def send(remote: str, input_text: str | None = None) -> str:
+        cmd = [
+            "ssh",
+            "-o", "ConnectTimeout=8",
+            "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=accept-new",
+            f"pi@{ip}",
+            remote,
+        ]
+        return child_reset_remote.call_with_stdin(use, cmd, input_text)
+
+    return send
+
+
+def reset_plan_payload(ip: str, *, runner: Callable[..., str] = run_cmd) -> dict:
+    """子の未送信の記録を数えるだけ(何も変えない)。取り込み・クローンの確認表示用。"""
+    if not ip or any(c in ip for c in " ;|&$()`<>\"'\\"):
+        return child_reset_remote.plan_payload(False, "子の IP が不正です", "")
+    step = child_reset_remote.run_plan(_reset_send(ip, runner))
+    msg = child_reset_remote.summarize(child_reset_remote.counts_from(step.parsed)) \
+        if step.ok else step.message
+    return child_reset_remote.plan_payload(step.ok, msg, step.output)
 
 
 def blank_sta_no(ip: str, *, runner: Callable[[list[str]], str] = run_cmd) -> StepResult:
@@ -309,9 +341,15 @@ def adopt_keeping_identity(
     aligned = _align_after_join(ip, inv_name, gw, runner=runner)
     if not aligned.ok:
         return aligned
+    # 取り込みでは消さない(いまの未送信は、このハブ宛ての新しい記録かもしれない)。件数だけ見せる。
+    # 数えられなくても取り込みは成功。推測の数字は出さない。
+    plan = reset_plan_payload(ip, runner=runner)
     return StepResult(
         ok=True,
-        message=f"{hostname} をこのハブへ取り込みました（ホスト名と局番号はそのまま）",
+        message=(
+            f"{hostname} をこのハブへ取り込みました（ホスト名と局番号はそのまま）。"
+            f"未送信の記録は消していません({plan['summary']})"
+        ),
         output=kh.output,
     )
 
@@ -350,6 +388,11 @@ def register_new_child(
     r = stop_publisher(ip, runner=runner)
     if not r.ok:
         return r
+    # クローン元の未送信の記録が残ると、改名で device_id が変わったとき別の event_id になり、
+    # 同じ出来事が別機として二重に登録される。改名の前に空にする(空を確認できなければ改名しない)。
+    reset = child_reset_remote.run_reset(_reset_send(ip, runner), safe_note="改名はしていません")
+    if not reset.ok:
+        return StepResult(ok=False, message=reset.message, output=reset.output)
     r = blank_sta_no(ip, runner=runner)
     if not r.ok:
         return r
@@ -387,6 +430,7 @@ def register_new_child(
         message=(
             f"{new_hostname} を登録しました。"
             "局番号は空です。子の画面で付けてください。"
+            f"{reset.message}。"
         ),
         output=new_ip,
     )

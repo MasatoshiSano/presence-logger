@@ -55,6 +55,8 @@ models/**/packerOut.zip
 
 # --- fleet-ui: TOFUで学習したMACは親ホスト固有のruntime状態。gitに載せない ---
 fleet/known_macs.json
+# --- フリート監視で「外した」子の非表示リスト(fleet_ui が書く runtime 状態。配布しない) ---
+fleet/hidden_children.json
 
 # --- 機体固有値: 新しいハブごとに手で書く。Git には載せない ---
 site.env

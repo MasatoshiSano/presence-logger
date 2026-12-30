@@ -19,6 +19,9 @@ def _env(extra=None):
     # ドライバの有無は test_pack_hub_usb_driver.py で見る。ここの検証が
     # 実行機の ~/8821au の有無で結果を変えないよう、無くても通す。
     env.setdefault("PACK_ALLOW_NO_DRIVER", "1")
+    # オフライン部品の作成はネットから約1GBを取る。既存の検証は触らせない
+    # （作成を呼ぶ検証は test_pack_offline_* が PACK_OFFLINE_CMD に偽物を入れて見る）。
+    env.setdefault("PACK_OFFLINE", "0")
     if extra:
         env.update(extra)
     return env
@@ -31,6 +34,7 @@ def test_rsync_excludes_cover_collision_and_secret_sources():
         "site.env",
         "fleet/children.conf",
         "fleet/known_macs.json",
+        "fleet/hidden_children.json",
         "*.db",
     ):
         assert item in out, f"{item} をキットに載せてはいけない"
@@ -71,6 +75,7 @@ def test_pack_tree_drops_children_and_writes_empty_inventory(tmp_path):
     (src / "fleet").mkdir(parents=True)
     (src / "fleet" / "children.conf").write_text("zero2\npizero2w-2.local\n", encoding="utf-8")
     (src / "fleet" / "known_macs.json").write_text('{"a":1}\n', encoding="utf-8")
+    (src / "fleet" / "hidden_children.json").write_text('{"hidden":[]}\n', encoding="utf-8")
     (src / "site.env").write_text("HUB_HOSTNAME=parent\n", encoding="utf-8")
     (src / ".venv" / "bin").mkdir(parents=True)
     (src / ".venv" / "bin" / "python").write_text("x", encoding="utf-8")
@@ -87,6 +92,7 @@ def test_pack_tree_drops_children_and_writes_empty_inventory(tmp_path):
     assert not (payload / "site.env").exists()
     assert not (payload / "fleet" / "children.conf").exists()
     assert not (payload / "fleet" / "known_macs.json").exists()
+    assert not (payload / "fleet" / "hidden_children.json").exists()
     assert not (payload / ".venv").exists()
     assert not (payload / "inbox.db").exists()
 
@@ -586,13 +592,64 @@ def test_copy_desktop_exec_parses_to_expected_argv(copy_desktop):
     assert "\\" not in script  # エスケープの痕跡が残っていない
 
 
-def _run_copy_script(script, home):
+# ランチャーの Exec が USB を探す場所。実物のままだと、利用者の USB の
+# copy-to-this-pi.sh(COPY_DEST=実ユーザーの ~/projects/presence-logger へ rsync する)が
+# 先に見つかって実行され、作業場所が古い版で上書きされる(2026-11-12 の事故)。
+_LAUNCHER_ROOTS = ("/media", "/run/media")
+
+
+def _real_projects_snapshot():
+    """実ユーザーの ~/projects の中身(パス・大きさ・更新時刻)。書き込みの検出用。
+
+    .venv / .git などの巨大・頻繁に変わる所は見ない(事故は rsync での上書きで、ソースが変わる)。
+    """
+    import pwd
+
+    base = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, "projects")
+    skip = {".venv", ".git", "node_modules", "__pycache__", "logs", ".pytest_cache", ".ruff_cache"}
+    snap = {}
+    for root, dirs, files in os.walk(base):
+        dirs[:] = [d for d in dirs if d not in skip]
+        for f in files:
+            p = os.path.join(root, f)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            snap[p] = (st.st_size, st.st_mtime_ns)
+    return snap
+
+
+def _run_copy_script(script, home, tmp_path, real_roots=_LAUNCHER_ROOTS):
+    """ランチャーのスクリプトを、実物の /media・/run/media・実ユーザーの home に触れずに実行する。
+
+    - 探す場所 real_roots を、tmp 内の存在しないフォルダに置き換える
+    - HOME / COPY_DEST / COPY_DESKTOP を tmp に向け、SUDO_USER を消し、USER を存在しない名前にする
+      (kit 側の home 解決 getent passwd が、実ユーザーの home を返さない)
+    - 実行の前後で実ユーザーの ~/projects が変わっていないことを確かめる
+    """
     import subprocess
 
-    env = dict(os.environ, HOME=str(home))
-    return subprocess.run(  # noqa: S603
-        ["/bin/bash", "-c", script], input="\n", capture_output=True, text=True, env=env, timeout=30
+    needle = "find " + " ".join(real_roots) + " "
+    assert needle in script, f"ランチャーの探索場所が想定と違う: {needle!r}"
+    fake = " ".join(str(tmp_path / "no-such-root" / str(i)) for i, _ in enumerate(real_roots))
+    safe_script = script.replace(needle, f"find {fake} ")
+    env = dict(
+        os.environ,
+        HOME=str(home),
+        COPY_DEST=str(tmp_path / "copy-dest"),
+        COPY_DESKTOP=str(tmp_path / "copy-desktop"),
+        USER="no_such_user_for_test",
+        LOGNAME="no_such_user_for_test",
     )
+    env.pop("SUDO_USER", None)
+    before = _real_projects_snapshot()
+    r = subprocess.run(  # noqa: S603
+        ["/bin/bash", "-c", safe_script], input="\n", capture_output=True, text=True,
+        env=env, timeout=30,
+    )
+    assert _real_projects_snapshot() == before, "実ユーザーの ~/projects が書き換わった"
+    return r
 
 
 def test_copy_desktop_script_runs_kit_found_under_home(copy_desktop, tmp_path):
@@ -601,14 +658,408 @@ def test_copy_desktop_script_runs_kit_found_under_home(copy_desktop, tmp_path):
     kit.mkdir(parents=True)
     marker = tmp_path / "ran.txt"
     (kit / "copy-to-this-pi.sh").write_text(f'echo ran > "{marker}"\n', encoding="utf-8")
-    r = _run_copy_script(_read_argv(copy_desktop)[6], home)
+    r = _run_copy_script(_read_argv(copy_desktop)[6], home, tmp_path)
     assert marker.read_text().strip() == "ran", r.stdout + r.stderr
 
 
 def test_copy_desktop_script_reports_missing_kit(copy_desktop, tmp_path):
     home = tmp_path / "empty-home"
     home.mkdir()
-    r = _run_copy_script(_read_argv(copy_desktop)[6], home)
-    if "見つかりません" not in r.stdout:
-        pytest.skip("実機の USB に copy-to-this-pi.sh があり干渉している")
+    r = _run_copy_script(_read_argv(copy_desktop)[6], home, tmp_path)
+    assert "見つかりません" in r.stdout, r.stdout + r.stderr
     assert r.returncode == 0
+
+
+def test_copy_script_helper_never_runs_a_kit_on_the_real_media_roots(copy_desktop, tmp_path):
+    """実物の USB が /media にあっても、テストはそれを実行しない(2026-11-12 の事故の回帰)。
+
+    疑似の /media・/run/media(tmp)に目印スクリプトを置き、「実物の探索場所」だと
+    ヘルパーに教える。ヘルパーが置き換えを怠ると、目印が実行されてしまう。
+    """
+    fake_media = tmp_path / "fake-media"
+    fake_run_media = tmp_path / "fake-run-media"
+    marker = tmp_path / "usb-kit-ran.txt"
+    for root in (fake_media, fake_run_media):
+        kit = root / "pi" / "USB8G" / "presence-hub-kit"
+        kit.mkdir(parents=True)
+        (kit / "copy-to-this-pi.sh").write_text(f'echo ran >> "{marker}"\n', encoding="utf-8")
+    roots = (str(fake_media), str(fake_run_media))
+    # ランチャーの探索場所を、疑似の「実物の USB のある場所」に差し替えた状態を作る
+    script = _read_argv(copy_desktop)[6].replace(
+        "find " + " ".join(_LAUNCHER_ROOTS) + " ", "find " + " ".join(roots) + " "
+    )
+    # 差し替えが効いている(置き換えなしで実行すれば、目印が実行される)ことを、先に確認する
+    unsafe_home = tmp_path / "unsafe-home"
+    unsafe_home.mkdir()
+    import subprocess
+
+    subprocess.run(  # noqa: S603
+        ["/bin/bash", "-c", script], input="\n", capture_output=True, text=True,
+        env=dict(os.environ, HOME=str(unsafe_home)), timeout=30,
+    )
+    assert marker.exists(), "前提: 置き換えなしなら目印が実行される"
+    marker.unlink()
+
+    home = tmp_path / "home"
+    home.mkdir()
+    r = _run_copy_script(script, home, tmp_path, real_roots=roots)
+    assert not marker.exists(), "疑似の /media の USB キットが実行された\n" + r.stdout + r.stderr
+    assert "見つかりません" in r.stdout
+
+
+def test_readme_carries_the_same_prep_guide_as_the_wizard(tmp_path):
+    """画面の「準備するもの」と USB 直下の README は同じ定義・同じ文面。"""
+    guide = run_bash("source scripts/lib/wizard-prep.sh; wizard_prep_guide", env=_env()).stdout
+    readme = _readme_after_pack(tmp_path)
+    assert guide.strip() in readme
+    assert "これから 15 個の質問" in readme
+    assert "PCに貼ってある番号" in readme
+    assert "平時のWi-Fi名" in readme
+    assert "保守用のWi-Fi名" in readme
+    assert ("旧ハブと同じ名前とパスワードにすると、"
+            "旧ハブでクローン済みの子が自動で付きます") in readme
+
+
+def test_readme_says_copy_source_not_oyaki_and_explains_warn_log(tmp_path):
+    readme = _readme_after_pack(tmp_path)
+    assert "親機" not in readme
+    assert "コピー元のラズパイ" in readme
+    assert "WARN が出たときは内容を読み" not in readme
+    assert ".kit/preflight.log" in readme
+    assert "6.5GiB 未満" in readme
+    assert "5GiB 未満" not in readme.replace("6.5GiB 未満", "")
+
+
+def test_kit_site_env_template_always_says_ap_if_auto(tmp_path):
+    # 名前(wlan1)は機械ごとに入れ替わる。雛形は auto に書き換え、元の site.env は変えない。
+    for i, body in enumerate(("AP_IF=wlan1\n", "AP_IF=\n", "")):
+        site = tmp_path / f"site{i}.env"
+        site.write_text("HUB_HOSTNAME=parent\nAP_SSID=presence-hub\n" + body, encoding="utf-8")
+        out = tmp_path / f"tpl{i}.env"
+        run_bash(f'{SOURCE}; pack_blank_identity "{site}" "{out}"', env=_env({}))
+        lines = out.read_text(encoding="utf-8").splitlines()
+        assert lines.count("AP_IF=auto") == 1, body
+        assert "AP_SSID=" in lines
+        assert site.read_text(encoding="utf-8").endswith(body)
+
+
+
+# --- オフライン部品の組み込み -------------------------------------------------
+
+def _offline_pack(tmp_path, fake_bin, *, offline_cmd_body, extra=None):
+    """docker を偽物にして pack_hub_kit を最後まで流す。
+    偽の部品作成コマンドの引数は offline.log へ"""
+    fake_bin(
+        "docker",
+        'case "$1" in\n'
+        '  image) exit 0 ;;\n'
+        '  save) echo "docker $*" >> "$FAKE_LOG"; while [ "$1" != -o ]; do shift; done;'
+        ' printf tar > "$2" ;;\n'
+        'esac',
+    )
+    cmd = tmp_path / "fake-pack-offline.sh"
+    cmd.write_text(
+        "#!/usr/bin/env bash\n"
+        f'echo "$1" >> "{tmp_path / "offline.log"}"\n' + offline_cmd_body + "\n",
+        encoding="utf-8",
+    )
+    src = tmp_path / "src"
+    src.mkdir(exist_ok=True)
+    dest = tmp_path / "staging"          # USB でなく任意のフォルダ
+    site = tmp_path / "site.env"
+    site.write_text("SITE_ID=x\n", encoding="utf-8")
+    proc = run_bash(
+        f'{SOURCE}; pack_hub_kit "{src}" "{dest}"',
+        env=_env({
+            "PACK_OFFLINE": "1",
+            "PACK_OFFLINE_CMD": str(cmd),
+            "PACK_SITE_ENV": str(site),
+            "PACK_SECRETS": str(tmp_path / "no-secrets"),
+            "PACK_ALLOW_NO_PSK": "1",
+            **(extra or {}),
+        }),
+        check=False,
+    )
+    return proc, dest / "presence-hub-kit"
+
+
+def test_pack_offline_runs_after_images_into_any_folder(tmp_path, fake_bin):
+    proc, kit = _offline_pack(tmp_path, fake_bin, offline_cmd_body="exit 0")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert (tmp_path / "offline.log").read_text(encoding="utf-8").strip() == str(kit)
+    # 部品を作る時点では、イメージの tar は保存済み（images.lock が tar を要求するため）
+    assert (kit / ".kit" / "docker-images" / "bridge.tar").exists() or any(
+        (kit / ".kit" / "docker-images").glob("*.tar"))
+    assert "--platform linux/arm64" in (tmp_path / "calls.log").read_text(encoding="utf-8")
+    assert "10〜20分" in proc.stdout
+    assert "オフライン部品の作成:" in proc.stdout
+    assert "丸ごとコピー" in proc.stdout          # フォルダに作ったときの案内
+
+
+def test_pack_offline_failure_stops_without_success_message(tmp_path, fake_bin):
+    proc, _kit = _offline_pack(tmp_path, fake_bin, offline_cmd_body="echo 取得失敗 >&2; exit 1")
+    assert proc.returncode == 1
+    assert "✅ USB キットを書きました" not in proc.stdout
+    assert "オフライン用の部品を作れませんでした" in proc.stderr
+    assert "PACK_OFFLINE=0" in proc.stderr
+
+
+def test_pack_offline_zero_is_the_online_kit(tmp_path, fake_bin):
+    proc, kit = _offline_pack(tmp_path, fake_bin, offline_cmd_body="exit 0",
+                              extra={"PACK_OFFLINE": "0"})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not (tmp_path / "offline.log").exists()
+    assert "ネットが要るキット" in proc.stdout
+    readme = (kit / "README.txt").read_text(encoding="utf-8")
+    assert "ネットが要るキット" in readme
+    assert "インターネットにつながっていなくても" not in readme
+
+
+def test_pack_skip_docker_never_builds_offline_part(tmp_path, fake_bin):
+    proc, _kit = _offline_pack(tmp_path, fake_bin, offline_cmd_body="exit 0",
+                               extra={"PACK_SKIP_DOCKER": "1"})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not (tmp_path / "offline.log").exists()
+
+
+def test_readme_offline_section_sits_between_prep_guide_and_steps(tmp_path):
+    guide = run_bash("source scripts/lib/wizard-prep.sh; wizard_prep_guide", env=_env()).stdout
+    out = tmp_path / "README.txt"
+    run_bash(f'{SOURCE}; pack_write_readme "{out}" 1', env=_env())
+    readme = out.read_text(encoding="utf-8")
+    g_end = readme.index(guide.strip()) + len(guide.strip())
+    o = readme.index("この USB だけで導入できます")
+    steps = readme.index("新機（Raspberry Pi OS Desktop")
+    assert g_end <= o < steps
+    for needle in ("インターネットにつながっていなくても", "PRESENCE_ALLOW_NETWORK=1",
+                   "HUB_MODE=0", "6.5GiB", "1.8GB", "壊れていないか自動で照合"):
+        assert needle in readme
+    assert "親機" not in readme
+
+
+# --- PACK_OFFLINE_REUSE と部品作成が1つの流れで共存する ---------------------------
+
+def test_pack_offline_reuse_runs_the_parts_script_without_the_download_notice(tmp_path, fake_bin):
+    old = tmp_path / "old-kit"
+    old.mkdir()
+    body = f'echo "REUSE=$PACK_OFFLINE_REUSE" >> "{tmp_path / "offline.log"}"'
+    proc, kit = _offline_pack(tmp_path, fake_bin, offline_cmd_body=body,
+                              extra={"PACK_OFFLINE_REUSE": str(old)})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    log = (tmp_path / "offline.log").read_text(encoding="utf-8")
+    assert str(kit) in log
+    assert f"REUSE={old}" in log
+    assert "ネットには出ません" in proc.stdout
+    assert "約1GBを取得" not in proc.stdout
+
+
+def test_pack_offline_reuse_failure_stops_and_points_at_allow_network(tmp_path, fake_bin):
+    old = tmp_path / "old-kit"
+    old.mkdir()
+    body = "echo 再利用できません >&2; exit 1"
+    proc, _kit = _offline_pack(tmp_path, fake_bin, offline_cmd_body=body,
+                               extra={"PACK_OFFLINE_REUSE": str(old)})
+    assert proc.returncode == 1
+    assert "✅ USB キットを書きました" not in proc.stdout
+    assert "PRESENCE_ALLOW_NETWORK=1" in proc.stderr
+    assert "ネットにつないでからもう一度" not in proc.stderr
+
+
+def test_pack_offline_zero_ignores_reuse_with_a_warning(tmp_path, fake_bin):
+    old = tmp_path / "old-kit"
+    old.mkdir()
+    proc, _kit = _offline_pack(tmp_path, fake_bin, offline_cmd_body="exit 0",
+                               extra={"PACK_OFFLINE": "0", "PACK_OFFLINE_REUSE": str(old)})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not (tmp_path / "offline.log").exists()
+    assert "PACK_OFFLINE_REUSE が指定されています" in proc.stderr
+
+
+def test_pack_offline_script_is_still_an_alias_of_the_cmd_override(tmp_path):
+    cmd = tmp_path / "alias.sh"
+    log = tmp_path / "alias.log"
+    cmd.write_text(f'#!/usr/bin/env bash\necho "$1" > "{log}"\n', encoding="utf-8")
+    kit = tmp_path / "kit"
+    run_bash(f'{SOURCE}; pack_build_offline "{kit}"',
+             env=_env({"PACK_OFFLINE_SCRIPT": str(cmd)}))
+    assert (tmp_path / "alias.log").read_text(encoding="utf-8").strip() == str(kit)
+
+
+# --- sudo で作った出力先を実行ユーザーへ戻す ---------------------------------------
+
+def _owner_fix(tmp_path, fake_bin, *, fs="ext4", chown_rc=0, sudo_user="alice", dest_exists=True):
+    fake_bin("id", 'if [ "$1" = -u ]; then echo 0; else echo root; fi')
+    fake_bin("stat", f'echo "{fs}"')
+    fake_bin("chown", f'echo "chown $*" >> "$FAKE_LOG"; exit {chown_rc}')
+    dest = tmp_path / "dest"
+    if dest_exists:
+        dest.mkdir()
+    kit = dest / "presence-hub-kit"
+    kit.mkdir(parents=True, exist_ok=True)
+    env = _env({"SUDO_USER": sudo_user} if sudo_user else {})
+    if not sudo_user:
+        env.pop("SUDO_USER", None)
+    proc = run_bash(f'{SOURCE}; pack_fix_owner "{kit}" "{"" if dest_exists else dest}"',
+                    env=env, check=False)
+    lines = fake_bin.log.read_text(encoding="utf-8").splitlines()
+    calls = [ln for ln in lines if ln.startswith("chown")]
+    return proc, calls, kit, dest
+
+
+def test_owner_is_handed_back_recursively_on_a_normal_filesystem(tmp_path, fake_bin):
+    proc, calls, kit, _ = _owner_fix(tmp_path, fake_bin)
+    assert proc.returncode == 0
+    assert proc.stderr == ""
+    assert calls == [f"chown -R alice:alice {kit}"]
+
+
+def test_owner_fix_also_covers_the_dest_folder_it_created(tmp_path, fake_bin):
+    proc, calls, kit, dest = _owner_fix(tmp_path, fake_bin, dest_exists=False)
+    assert proc.returncode == 0
+    assert calls == [f"chown -R alice:alice {kit}", f"chown alice:alice {dest}"]
+
+
+def test_owner_fix_is_silently_skipped_on_fat(tmp_path, fake_bin):
+    for fs in ("msdos", "vfat", "exfat"):
+        proc, calls, _kit, _ = _owner_fix(tmp_path, fake_bin, fs=fs)
+        assert proc.returncode == 0, fs
+        assert (proc.stdout, proc.stderr) == ("", ""), fs
+        assert calls == [], fs
+        fake_bin.log.write_text("", encoding="utf-8")
+        (tmp_path / "dest" / "presence-hub-kit").rmdir()
+        (tmp_path / "dest").rmdir()
+
+
+def test_owner_fix_failure_is_one_warning_and_still_success(tmp_path, fake_bin):
+    proc, calls, _kit, _ = _owner_fix(tmp_path, fake_bin, chown_rc=1)
+    assert proc.returncode == 0
+    assert len(proc.stderr.strip().splitlines()) == 1
+    assert "所有者を alice に戻せませんでした" in proc.stderr
+    assert len(calls) == 1
+
+
+def test_owner_fix_does_nothing_without_sudo_user(tmp_path, fake_bin):
+    proc, calls, _kit, _ = _owner_fix(tmp_path, fake_bin, sudo_user=None)
+    assert proc.returncode == 0
+    assert calls == []
+
+
+def test_pack_hub_kit_keeps_failure_status_and_fixes_nothing_when_no_kit_exists(tmp_path, fake_bin):
+    fake_bin("id", 'if [ "$1" = -u ]; then echo 0; else echo root; fi')
+    fake_bin("stat", "echo ext4")
+    fake_bin("chown", 'echo "chown $*" >> "$FAKE_LOG"')
+    missing = str(tmp_path / "missing.env")
+    proc = run_bash(f'{SOURCE}; pack_hub_kit "{tmp_path / "src"}" "{tmp_path / "dest"}"',
+                    env=_env({"SUDO_USER": "alice", "PACK_SITE_ENV": missing}), check=False)
+    assert proc.returncode == 1          # site.env が無い → 作成は失敗のまま
+    assert "chown" not in fake_bin.log.read_text(encoding="utf-8")
+
+
+# --- 権限を落とすオフライン部品作成が、root 作成の docker-images を読めること ----------------
+
+def _drop_privileges_pack(tmp_path, fake_bin, *, sudo_user="alice", root=True):
+    """root(sudo)での pack_build_offline を疑似する。
+    - chown -R <dir> は、その場所に「alice 所有」の印(.owned)を置く
+    - runuser は、権限を落とした実行として RUNAS を立てて続きのコマンドを実行する
+    - 偽の部品作成コマンドは、RUNAS のとき、docker-images の各 .tar を、印が無ければ
+      「Permission denied」で読めない(root 作成の 0600 の .tar を別ユーザーが読めない状況)
+    """
+    fake_bin("id", f'if [ "$1" = -u ]; then echo {0 if root else 1000}; else echo x; fi')
+    fake_bin("getent", 'echo "alice:x:1000:1000::/home/alice:/bin/bash"')
+    fake_bin("chown",
+             'echo "chown $*" >> "$FAKE_LOG"\n'
+             'for a in "$@"; do [ -d "$a" ] && touch "$a/.owned"; done; exit 0')
+    fake_bin("runuser",
+             'echo "runuser $*" >> "$FAKE_LOG"\n'
+             'shift 3   # -u <user> --\n'
+             'RUNAS=1 "$@"')
+    kit = tmp_path / "presence-hub-kit"
+    for d in ("offline", "docker-images", "driver"):
+        (kit / ".kit" / d).mkdir(parents=True)
+    (kit / ".kit/docker-images/eclipse-mosquitto.tar").write_text("tar")
+    for n in ("origin.env", "secrets.env.template", "site.env.template"):
+        (kit / ".kit" / n).write_text("SECRET=1\n")
+    cmd = tmp_path / "fake-offline.sh"
+    cmd.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ -n "${RUNAS:-}" ]; then\n'
+        '  for t in "$1"/.kit/docker-images/*.tar; do\n'
+        '    [ -e "$1/.kit/docker-images/.owned" ] || '
+        '{ echo "sha256sum: docker-images/$(basename "$t"): Permission denied" >&2; exit 1; }\n'
+        '  done\n'
+        'fi\n',
+        encoding="utf-8",
+    )
+    env = _env({"PACK_OFFLINE_CMD": str(cmd)})
+    if sudo_user:
+        env["SUDO_USER"] = sudo_user
+    else:
+        env.pop("SUDO_USER", None)
+    proc = run_bash(f'{SOURCE}; pack_build_offline "{kit}"', env=env, check=False)
+    log = fake_bin.log.read_text(encoding="utf-8").splitlines()
+    return proc, log, kit
+
+
+def test_offline_build_hands_docker_images_over_before_dropping_privileges(tmp_path, fake_bin):
+    proc, log, kit = _drop_privileges_pack(tmp_path, fake_bin)
+    assert proc.returncode == 0, proc.stderr           # 修正前は Permission denied で失敗
+    chowns = [ln for ln in log if ln.startswith("chown")]
+    assert f"chown -R alice:alice {kit}/.kit/docker-images" in chowns
+    assert f"chown -R alice:alice {kit}/.kit/offline" in chowns
+    assert f"chown -R alice:alice {kit}/.kit/driver" in chowns
+    # chown が全部済んでから runuser
+    first_runuser = next(i for i, ln in enumerate(log) if ln.startswith("runuser"))
+    assert all(i < first_runuser for i, ln in enumerate(log) if ln.startswith("chown"))
+
+
+def test_offline_build_never_hands_secret_files_to_the_user(tmp_path, fake_bin):
+    proc, log, _kit = _drop_privileges_pack(tmp_path, fake_bin)
+    assert proc.returncode == 0, proc.stderr
+    chowns = " ".join(ln for ln in log if ln.startswith("chown"))
+    for n in ("origin.env", "secrets.env.template", "site.env.template"):
+        assert n not in chowns
+    assert not any(ln.endswith(f"alice:alice {_kit}/.kit") or ln.endswith(f"alice:alice {_kit}")
+                   for ln in log)                      # .kit 全体の再帰 chown もしない
+
+
+def test_offline_build_without_sudo_user_does_not_chown_or_drop_privileges(tmp_path, fake_bin):
+    for i, kw in enumerate(({"sudo_user": None}, {"sudo_user": "root"}, {"root": False})):
+        base = tmp_path / f"case{i}"
+        base.mkdir()
+        fake_bin.log.write_text("", encoding="utf-8")
+        proc, log, _kit = _drop_privileges_pack(base, fake_bin, **kw)
+        assert proc.returncode == 0, (kw, proc.stderr)
+        assert not any(ln.startswith(("chown", "runuser")) for ln in log), kw
+
+
+def test_offline_build_skips_missing_dirs_without_failing(tmp_path, fake_bin):
+    # docker-images・driver が無くても、ある場所(.kit/offline)だけに chown する
+    fake_bin("id", "echo 0")
+    fake_bin("getent", 'echo "alice:x:1000:1000::/home/alice:/bin/bash"')
+    fake_bin("chown", 'echo "chown $*" >> "$FAKE_LOG"')
+    fake_bin("runuser", 'shift 3; "$@"')
+    kit = tmp_path / "kit"
+    cmd = tmp_path / "ok.sh"
+    cmd.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    proc = run_bash(f'{SOURCE}; pack_build_offline "{kit}"',
+                    env=_env({"SUDO_USER": "alice", "PACK_OFFLINE_CMD": str(cmd)}), check=False)
+    assert proc.returncode == 0, proc.stderr
+    lines = fake_bin.log.read_text(encoding="utf-8").splitlines()
+    chowns = [ln for ln in lines if ln.startswith("chown")]
+    assert chowns == [f"chown -R alice:alice {kit}/.kit/offline"]
+
+
+def test_kit_site_env_template_blanks_other_sites_wifi_names(tmp_path):
+    # 他の拠点の平時Wi-Fi名・保守Wi-Fi名を配布先に見せない。行は残し値だけ空。元は変えない。
+    for i, tail in enumerate(("HOME_SSID=UFI_x\nADMIN_SSID=F660P-sDcS-G\n",
+                              "HOME_SSID=\nADMIN_SSID=\n")):
+        site = tmp_path / f"s{i}.env"
+        site.write_text("AP_SSID=presence-hub\nFACTORY_SSID=HIME\n" + tail, encoding="utf-8")
+        out = tmp_path / f"t{i}.env"
+        run_bash(f'{SOURCE}; pack_blank_identity "{site}" "{out}"', env=_env({}))
+        lines = out.read_text(encoding="utf-8").splitlines()
+        assert "HOME_SSID=" in lines
+        assert "ADMIN_SSID=" in lines
+        assert "F660P-sDcS-G" not in out.read_text(encoding="utf-8")
+        assert "FACTORY_SSID=HIME" in lines          # 工場網は引き継ぐ
+        assert site.read_text(encoding="utf-8").endswith(tail)

@@ -1,0 +1,9 @@
+[Unit]
+Description=Reconcile Presence Logger after startup and runtime outages
+PartOf=presence-logger.service
+After=presence-logger.service
+
+[Timer]
+OnActiveSec=30s
+OnUnitInactiveSec=30s
+Unit=presence-logger-recovery.service

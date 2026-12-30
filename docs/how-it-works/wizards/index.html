@@ -148,27 +148,25 @@
   <li><strong>局番号を付ける</strong> — 登録直後は空です。子の画面（ブラウザ）から入れて完了。</li>
 </ol>
 
-<h3>1（引っ越し）を選ぶと、さらに3択</h3>
+<h3>1（引っ越し）を選ぶと、さらに2択</h3>
 <pre><span class="c">既存の子はホスト名と局番号を残します。
 </span>
-  <span class="hl">1)</span> 旧親が同じ工場網でまだ動いている
-  <span class="hl">2)</span> 旧親はもう使わない / 別の工場網 / 子のSDをクローンした
-  <span class="hl">3)</span> 子はもうこのハブの AP に繋がっている</pre>
+  <span class="hl">1)</span> 旧親はもう使わない / 別の工場網 / 子のSDをクローンした
+  <span class="hl">2)</span> 子はもうこのハブの AP に繋がっている</pre>
 
 <table>
   <tr><th>選択</th><th>聞かれること / すること</th></tr>
-  <tr><td class="q">1</td><td>旧親のホスト名。旧親へ鍵を1回入れる案内（<code>ssh-copy-id</code>）が出るのでその通り打つ。あとは旧親から一覧を取ってまとめて移す。</td></tr>
-  <tr><td class="q">2</td><td>子のSDをUSBカードリーダに挿す。<strong>どこに挿さったかは聞かれません</strong>（自動で探します）。書き終えたらSDを子に戻して起動し、もう一度 1 → 3。</td></tr>
-  <tr><td class="q">3</td><td>いちばん簡単。電波に居る未登録の子を探してそのまま取り込む。</td></tr>
+  <tr><td class="q">1</td><td>子のSDをUSBカードリーダに挿す。<strong>どこに挿さったかは聞かれません</strong>（自動で探します）。書き終えたらSDを子に戻して起動し、もう一度 1 → 2。</td></tr>
+  <tr><td class="q">2</td><td>いちばん簡単。電波に居る未登録の子を探してそのまま取り込む。</td></tr>
 </table>
 
 <!-- ───────────── 3 ───────────── -->
 <h2 id="s3"><span class="idx">3</span>ハブを作る</h2>
-<p class="lead">親機を動かしたまま2台目を作れます。USB 1本で運びます。</p>
+<p class="lead">コピー元のラズパイを動かしたままでも、止めて入れ替えでも、2台目を作れます。USB 1本で運びます。</p>
 
 <div class="note stop">
   <span class="lbl">先に読む — 現状このまま実行すると失敗します</span>
-  <p>素の Raspberry Pi OS（trixie）では <strong>bootstrap のフェーズ20 が必ず止まります</strong>。<code>raspberrypi-kernel-headers</code> が trixie に存在せず、<code>docker-compose-plugin</code> は Docker 社のリポジトリにしかないためです（親機は手で足してあります）。現場へ出す前にコード修正が要ります。詳細は<a href="#s5">5章</a>。</p>
+  <p>素の Raspberry Pi OS（trixie）では <strong>bootstrap のフェーズ20 が必ず止まります</strong>。<code>raspberrypi-kernel-headers</code> が trixie に存在せず、<code>docker-compose-plugin</code> は Docker 社のリポジトリにしかないためです（コピー元のラズパイは手で足してあります）。現場へ出す前にコード修正が要ります。詳細は<a href="#s5">5章</a>。</p>
 </div>
 
 <h3>USB に載るもの / 載らないもの</h3>
@@ -193,7 +191,7 @@
   <div class="box">
     <span class="tag">載らない</span>
     <h4>置いていくもの</h4>
-    <p>親の子一覧、Oracleパスワード、APパスワード、ホスト名・固定IP・AP名などの機体固有値、detectorイメージ、SQLiteバッファ。</p>
+    <p>コピー元の子一覧、Oracleパスワード、APパスワード、ホスト名・固定IP・AP名などの機体固有値、detectorイメージ、SQLiteバッファ。</p>
   </div>
 </div>
 
@@ -205,38 +203,49 @@
 <h3>手順</h3>
 <ol>
   <li><strong>【数日前】固定IPを申請</strong> — 新機の <code>wlan0</code> のMACを許可登録してもらいます。MACは新機で <code>cat /sys/class/net/wlan0/address</code>。ウィザードは登録の有無を確かめません。</li>
-  <li><strong>【親機】USBを作る</strong> — USBを挿して、デスクトップの <strong>ハブ用USBを作る</strong> をクリック。挿さっているUSBを自動で見つけ、確認してから書き出します。</li>
+  <li><strong>【コピー元のラズパイ】USBを作る</strong> — USBを挿して、デスクトップの <strong>ハブ用USBを作る</strong> をクリック。挿さっているUSBを自動で見つけ、確認してから書き出します。</li>
   <li><strong>【新機】コピー</strong> — USBを挿し、<code>presence-hub-kit</code> の「このUSBからコピー」をダブルクリック。開かないときは <code>bash /media/pi/*/presence-hub-kit/copy-to-this-pi.sh</code>。</li>
-  <li><strong>【新機】ハブ初期設定</strong> — コピーが終わると同じ画面で事前点検が走り、続けて自動で始まります（BLOCK が出たら止まるので、直してからデスクトップのアイコンをクリック）。この時点では電波もコンテナも起動しません（親機とぶつからないため）。</li>
+  <li><strong>【新機】ハブ初期設定</strong> — コピーが終わると同じ画面で事前点検が走り、続けて自動で始まります。止まるのは BLOCK が出たとき（<code>/</code> の空きが 5GiB 未満のときを含む。直してからデスクトップのアイコンをクリック）だけで、WARN は画面に出さず <code>~/projects/presence-logger/.kit/preflight.log</code> に残します。この時点では電波もコンテナも起動しません（コピー元のラズパイとぶつからないため）。</li>
   <li><strong>【新機】再起動して子を迎える</strong> — 終わったら再起動し、2章の手順で子を足します。</li>
 </ol>
 
-<h3>聞かれること（全7項目）</h3>
+<h3>始める前に出る「準備するもの」</h3>
+<p>最初の質問の前に、聞かれる項目と、答えが分かる場所の一覧が出ます（同じ文面が USB 直下の <code>README.txt</code> にもあります）。「準備できたら Enter」で始まります。止まるのはここ1回だけです。途中で間違えたら <code>0</code> で1つ戻れます。確認画面で <code>y</code> を押すまで何も書き込まないので、途中でやめても安全です。</p>
+
+<h3>聞かれること（全15問）</h3>
 <table>
   <tr><th>順</th><th>質問</th><th>答え方</th></tr>
-  <tr><td class="q">—</td><td>番号で選ぶ</td><td>親機と<strong>同時に動かすなら 1</strong>／親機をもう使わないなら 2</td></tr>
-  <tr><td class="q">①</td><td>このハブのホスト名</td><td>Enter で <code>&lt;親&gt;-2</code>。同居なら親と別名が必須</td></tr>
-  <tr><td class="q">②</td><td>工場の Wi-Fi 名</td><td>Enter（コピー元と同じでよい）</td></tr>
-  <tr><td class="q">③</td><td>このハブの工場固定IP</td><td><strong>手で入力</strong>。同居では既定値が出ません</td></tr>
-  <tr><td class="q">④</td><td>ゲートウェイ / DNS</td><td>Enter（コピー元と同じ）</td></tr>
-  <tr><td class="q">⑤</td><td>Oracle 5問（ホスト・ポート・サービス・ユーザ・テーブル）</td><td>Enter（コピー元と同じ）</td></tr>
-  <tr><td class="q">⑥</td><td>子Pi用ハブAPの Wi-Fi 名</td><td>Enter で <code>&lt;ホスト名&gt;-hub</code>。同居なら親と別名が必須</td></tr>
-  <tr><td class="q">⑦</td><td>APパスワード（8文字以上）/ Oracleパスワード</td><td><strong>手で入力</strong>。画面には出ません</td></tr>
+  <tr><td class="q">①</td><td>1. PC番号</td><td><strong>手で入力</strong>。PC に貼ってある番号（PC+数字5桁。例: PC12345）。既定値なし。形が違うと確認が出ますが、拒否はしません。小文字（pc12345）のホスト名になります</td></tr>
+  <tr><td class="q">②</td><td>2. 工場の固定IP</td><td><strong>手で入力</strong>。情報システム部から受け取った資料の値。既定値なし</td></tr>
+  <tr><td class="q">③</td><td>3〜4. 工場のゲートウェイ / DNS</td><td>Enter（コピー元と同じ工場なら）</td></tr>
+  <tr><td class="q">④</td><td>5. 工場の Wi-Fi 名</td><td>Enter（コピー元と同じなら）</td></tr>
+  <tr><td class="q">⑤</td><td>6. 平時の Wi-Fi 名（工場網を切ったとき戻る Wi-Fi）</td><td><strong>確認して入力</strong>。コピー元の値は使いません。[] に出る、この機械がいまつながっている Wi-Fi 名でよければ Enter。空のままでは進めず、決められないときは「あとで」と入れます（警告が1行出て、切断は保存済みの接続から戻り先を探します）</td></tr>
+  <tr><td class="q">⑥</td><td>7. 保守用の Wi-Fi 名（遠隔操作に使う Wi-Fi）</td><td>Enter（平時の Wi-Fi と同じなら）。ここから離れると遠隔操作できなくなります</td></tr>
+  <tr><td class="q">⑦</td><td>8〜12. Oracle 5問（ホスト・ポート・サービス名・ユーザ・テーブル）</td><td>Enter（コピー元と同じなら）</td></tr>
+  <tr><td class="q">⑧</td><td>13. 子Pi用APの Wi-Fi 名</td><td>Enter で <code>&lt;PC番号&gt;-hub</code></td></tr>
+  <tr><td class="q">⑨</td><td>14〜15. 子Pi用APのパスワード（8文字以上）/ Oracleパスワード</td><td><strong>手で入力</strong>。画面には出ません。APのパスワードは USB に入っていません。旧ハブと同じ名前とパスワードにすると、旧ハブでクローン済みの子が自動で付きます</td></tr>
 </table>
-<p class="flow">手で入れるのは ③ と ⑦ だけ。ほかは Enter で通せます。</p>
+<p class="flow">手で入れるのは PC番号・固定IP・平時の Wi-Fi 名・2つのパスワードだけ（平時の Wi-Fi 名は、いまつながっている名前が読めれば Enter）。ほかは Enter で通せます。以前は最初に「同時に動かす / 使わない」を選ぶ質問がありましたが、なくなりました。平時と保守用の Wi-Fi 名を聞くようになったため、13問 → 15問です。</p>
 
 <pre><span class="c">----- 確認 -----</span>
-  ① このハブのホスト名         : raspberrypi5-2
-  ② 工場の Wi-Fi 名            : HIME-H-REAP
-  ③ このハブの工場固定IP       : 172.22.13.18/24
-  ④ ゲートウェイ / DNS         : 172.22.13.1 / 10.166.1.70,10.166.1.17
-  ⑤ Oracle                     : ZHH001@10.166.5.93:1521/HHC001
+  ① PC番号（ホスト名）         : pc12345
+  ② 工場の固定IP               : 172.22.13.18/24
+  ③ ゲートウェイ / DNS         : 172.22.13.1 / 10.166.1.70,10.166.1.17
+  ④ 工場の Wi-Fi 名            : HIME-H-REAP
+  ⑤ 平時のWi-Fi名              : mitsumoba
+  ⑥ 保守用のWi-Fi名            : mitsumoba
+  ⑦ Oracle                     : ZHH001@10.166.5.93:1521/HHC001
      テーブル                   : HF1RCM01
-  ⑥ 子Pi用ハブAPの Wi-Fi名     : raspberrypi5-2-hub
-  ⑦ 子Pi用APパスワード         : （入力済み）
+  ⑧ 子Pi用ハブAPの Wi-Fi名     : pc12345-hub
+  ⑨ 子Pi用APパスワード         : （入力済み）
      Oracle パスワード          : （入力済み）
 <span class="c">---------------</span>
-y で進める / n で中止 / 0 で直前 / <span class="hl">1〜7 でその項目からやり直し</span></pre>
+y で進める / n で中止 / 0 で直前 / <span class="hl">1〜9 でその項目からやり直し</span></pre>
+
+<div class="note">
+  <span class="lbl">コピー元と同じ値を入れたとき</span>
+  <p>入れた PC番号または固定IPがコピー元のラズパイと同じときだけ、「コピー元のラズパイは止まっていますか？ y/N」と1回聞きます。コピー元が同じ工場網で動いていると、同じ名前・IPが2台になって工場網が壊れるためです。誤入力と、同じ機械の入れ直しの両方に効きます。通常は出ません。</p>
+</div>
 
 <h3>物理的に必要なもの</h3>
 <table>
@@ -249,14 +258,14 @@ y で進める / n で中止 / 0 で直前 / <span class="hl">1〜7 でその項
 
 <!-- ───────────── 4 ───────────── -->
 <h2 id="s4"><span class="idx">4</span>別の値にする項目</h2>
-<p class="lead">親機を動かしたまま2台目を作るとき、ここだけは必ず別にします。ウィザードは同じ値を弾きますが、理由を知っておくと迷いません。</p>
+<p class="lead">コピー元のラズパイを動かしたまま2台目を作るとき、ここだけは必ず別にします。ウィザードは同じ値が入ると「止まっていますか？」と聞きますが、理由を知っておくと迷いません。</p>
 
 <table>
   <tr><th>項目</th><th>衝突すると</th><th>ウィザードの扱い</th></tr>
-  <tr><td class="q">ホスト名</td><td>2台が互いの接続を切り合い、どちらのデータも届かない</td><td>拒否。既定は <code>&lt;親&gt;-2</code></td></tr>
-  <tr><td class="q">工場の固定IP</td><td><strong>工場網全体が壊れる</strong>。自分たちだけの問題で済まない</td><td>拒否。既定値なし</td></tr>
-  <tr><td class="q">子Pi用AP名</td><td>子がどちらのハブに繋ぐか不定になる</td><td>拒否。既定は <code>&lt;ホスト名&gt;-hub</code></td></tr>
-  <tr><td class="q">STA_NO</td><td>将来カメラを付けたとき記録の局番が重なる</td><td>親の値+3 を自動。<strong>3台目以降は手で直す</strong></td></tr>
+  <tr><td class="q">PC番号（ホスト名）</td><td>2台が互いの接続を切り合い、どちらのデータも届かない</td><td>既定値なし。コピー元と同じなら「止まっていますか？」</td></tr>
+  <tr><td class="q">工場の固定IP</td><td><strong>工場網全体が壊れる</strong>。自分たちだけの問題で済まない</td><td>既定値なし。コピー元と同じなら「止まっていますか？」</td></tr>
+  <tr><td class="q">子Pi用AP名</td><td>子がどちらのハブに繋ぐか不定になる（旧ハブと同じ名前・パスワードで引き継ぐ使い方もある）</td><td>拒否しない。既定は <code>&lt;PC番号&gt;-hub</code></td></tr>
+  <tr><td class="q">STA_NO</td><td>将来カメラを付けたとき記録の局番が重なる</td><td>コピー元の値+3 を自動。<strong>3台目以降は手で直す</strong></td></tr>
 </table>
 
 <div class="note ok">
@@ -266,7 +275,7 @@ y で進める / n で中止 / 0 で直前 / <span class="hl">1〜7 でその項
 
 <div class="note warn">
   <span class="lbl">例外</span>
-  <p>親と同じ名前・IP・AP名を使ってよいのは<strong>親機を止めて置き換えるとき</strong>だけです。その場合は最初の質問で 2 を選びます。両方動かしたまま同じ値にすると必ず事故ります。</p>
+  <p>コピー元と同じ PC番号・固定IPを使ってよいのは<strong>コピー元のラズパイを止めて置き換えるとき</strong>だけです。その場合は「止まっていますか？」に <code>y</code> と答えます。両方動かしたまま同じ値にすると必ず事故ります。</p>
 </div>
 
 <!-- ───────────── 5 ───────────── -->
@@ -279,7 +288,7 @@ y で進める / n で中止 / 0 で直前 / <span class="hl">1〜7 でその項
   <tr><td class="q">B2</td><td><strong>止まる</strong></td><td><code>docker-compose-plugin</code> は Docker社のaptリポジトリにしかない。素のPiにはそのリポジトリが無い</td></tr>
   <tr><td class="q">B3</td><td>効かない</td><td>ハブ初期設定の <code>p</code>（APパスワードだけやり直す）が<strong>実際のAPに反映されない</strong>。設定ファイルだけ新しくなる</td></tr>
   <tr><td class="q">B4</td><td>危険</td><td>フェーズ50 が戻り先Wi-Fi（F66）の自動接続を切るため、<strong>再起動後に新機へ遠隔で入れなくなる</strong>恐れ</td></tr>
-  <tr><td class="q">B5</td><td>誤表示</td><td>2台目で「HIME-H-REAPに接続」が「APを起動できません」と誤警告する。AP自体は動いているので実害なし</td></tr>
+  <tr><td class="q">B5</td><td>誤表示</td><td>2台目で「工場WiFiに接続」が「APを起動できません」と誤警告する。AP自体は動いているので実害なし</td></tr>
   <tr><td class="q">B6</td><td>読み残し</td><td><code>sudo</code> でpackするとドライバ源が見つからず、<strong>ドライバ無しのキットが「成功」で完成</strong>しうる。※「ハブ用USBを作る」アイコン経由なら対策済み</td></tr>
 </table>
 

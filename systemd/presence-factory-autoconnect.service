@@ -1,0 +1,17 @@
+[Unit]
+Description=Presence Logger optional factory network automatic connection
+Wants=NetworkManager.service docker.service
+After=NetworkManager.service docker.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/presence-logger
+ExecStart=/bin/bash -c 'exec /bin/bash ./desktop/presence-tools/connect-factory-wifi.sh --boot'
+Restart=on-failure
+RestartSec=30
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target

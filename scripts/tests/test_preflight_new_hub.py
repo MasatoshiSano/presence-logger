@@ -423,3 +423,117 @@ def test_preserved_docker_ce_without_compose_needs_manual_setup():
     assert "スキップ" in out
     assert "手動" in out
     assert "apt-get install がまるごと失敗" not in out
+
+
+def test_disk_floor_is_6_5_gib_for_the_offline_kit():
+    below = _verdict('preflight_disk_verdict 6815743')      # 6.5GiB - 1KiB
+    assert below.startswith("[WARN]")
+    assert "6.5GiB 未満" in below
+    at = _verdict('preflight_disk_verdict 6815744')          # ちょうど 6.5GiB
+    assert at.startswith("[INFO]")
+    old_floor = _verdict('preflight_disk_verdict 6000000')   # 5.7GiB: 以前は INFO だった
+    assert old_floor.startswith("[WARN]")
+
+
+def test_compose_bundled_on_usb_is_ok_even_without_apt_candidate():
+    out = _verdict('preflight_compose_verdict "" "(none)" "" "2.26.1-3"')
+    assert out.startswith("[OK]")
+    assert "USB に同梱(版 2.26.1-3)" in out
+
+
+def test_installed_compose_wins_over_usb_and_docker_ce_still_warns():
+    assert "が入っています" in _verdict('preflight_compose_verdict "5.1.3" "" "" "2.26.1-3"')
+    out = _verdict('preflight_compose_verdict "" "" "docker-ce" "2.26.1-3"')
+    assert out.startswith("[WARN]")
+
+
+def _offline_dir(tmp_path, *, pkgs=("docker-compose", "docker.io"), sums_ok=True):
+    import hashlib
+
+    root = tmp_path / ".kit"
+    apt = root / "offline" / "apt"
+    apt.mkdir(parents=True)
+    (apt / "docker-compose_2.26.1-3_arm64.deb").write_bytes(b"deb")
+    (apt / "Packages").write_text(
+        "".join(f"Package: {p}\nVersion: 2.26.1-3\n\n" for p in pkgs), encoding="utf-8")
+    (root / "offline" / "kit-info.env").write_text(
+        'KIT_FORMAT=1\nKIT_CREATED="2026-11-04 15:00:00+0900"\n', encoding="utf-8")
+    rel = "offline/apt/docker-compose_2.26.1-3_arm64.deb"
+    digest = hashlib.sha256(b"deb" if sums_ok else b"other").hexdigest()
+    (root / "offline" / "SHA256SUMS").write_text(f"{digest}  {rel}\n", encoding="utf-8")
+    return root / "offline"
+
+
+def test_kit_compose_version_comes_from_packages(tmp_path):
+    off = _offline_dir(tmp_path)
+    out = run_bash(f'{SOURCE}; preflight_kit_compose_version "{off}"', env=_env()).stdout
+    assert out.strip() == "2.26.1-3"
+    none = run_bash(f'{SOURCE}; preflight_kit_compose_version "{tmp_path / "nope"}"', env=_env())
+    assert none.stdout.strip() == ""
+
+
+def test_offline_info_line_when_nothing_is_missing(tmp_path):
+    off = _offline_dir(tmp_path)
+    lib = "$PWD/scripts/lib/offline-kit.sh"
+    out = run_bash(f'{SOURCE}; preflight_offline_verdict "{off}" "{lib}" ""', env=_env()).stdout
+    assert out.startswith("[INFO] offline USB のパッケージ: 2個 / 作成 2026-11-04 / 欠落なし")
+
+
+def test_offline_warns_on_corrupt_file_and_lists_it(tmp_path):
+    off = _offline_dir(tmp_path, sums_ok=False)
+    lib = "$PWD/scripts/lib/offline-kit.sh"
+    out = run_bash(f'{SOURCE}; preflight_offline_verdict "{off}" "{lib}" ""', env=_env()).stdout
+    assert out.startswith("[WARN] offline USB のパッケージ: 2個 / 作成 2026-11-04 / 欠落あり")
+    assert "docker-compose_2.26.1-3_arm64.deb" in out
+    assert "作り直してください" in out
+
+
+def test_offline_skip_sums_trusts_copy_time_check(tmp_path):
+    off = _offline_dir(tmp_path, sums_ok=False)
+    lib = "$PWD/scripts/lib/offline-kit.sh"
+    out = run_bash(f'{SOURCE}; preflight_offline_verdict "{off}" "{lib}" ""',
+                   env=_env({"PREFLIGHT_SKIP_SUMS": "1"})).stdout
+    assert out.startswith("[INFO]")
+    assert "コピー時に済み" in out
+
+
+def test_offline_warns_when_a_needed_package_is_absent_from_packages(tmp_path):
+    off = _offline_dir(tmp_path, pkgs=("docker-compose",))     # docker.io が無い
+    bdir = tmp_path / "bootstrap"
+    bdir.mkdir()
+    (bdir / "20-base-packages.sh").write_text(
+        "base_packages() { printf '%s\\n' docker-compose docker.io; }\n", encoding="utf-8")
+    lib = tmp_path / "offline-kit.sh"
+    lib.write_text(
+        "offline_kit_verify_sums() { return 0; }\n"
+        "offline_kit_package_list() { printf '%s\\n' docker-compose docker.io; }\n"
+        "offline_kit_missing_packages() {\n"
+        "  grep -q '^Package: docker.io$' \"$1\" || {\n"
+        "    echo '・パッケージ docker.io(USB を作った時に取得できていません)'; return 1; }\n"
+        "}\n", encoding="utf-8")
+    call = f'preflight_offline_verdict "{off}" "{lib}" "{bdir}"'
+    out = run_bash(f'{SOURCE}; {call}', env=_env()).stdout
+    assert out.startswith("[WARN] offline USB のパッケージ:")
+    assert "パッケージ docker.io" in out
+
+
+def test_offline_absent_kit_is_info_not_error(tmp_path):
+    call = f'preflight_offline_verdict "{tmp_path / "none"}" "" ""'
+    out = run_bash(f'{SOURCE}; {call}', env=_env()).stdout
+    assert out.startswith("[INFO] offline USB のパッケージ: ありません")
+
+
+def test_main_reports_usb_kit_compose_and_offline_line(tmp_path):
+    """USB キット直下の実行: .kit/offline があれば INFO 行が出る（読み取りのみ）。"""
+    import shutil
+
+    kit = tmp_path / "presence-hub-kit"
+    kit.mkdir()
+    shutil.copy("scripts/preflight-new-hub.sh", kit / "preflight-new-hub.sh")
+    off = _offline_dir(kit)
+    before = sorted(p.name for p in off.rglob("*"))
+    proc = run_bash(f'bash "{kit / "preflight-new-hub.sh"}"',
+                    env=_env({"HOME": str(tmp_path / "home")}), check=False)
+    assert proc.returncode in (0, 2), proc.stderr
+    assert "offline USB のパッケージ: 2個 / 作成 2026-11-04" in proc.stdout
+    assert sorted(p.name for p in off.rglob("*")) == before

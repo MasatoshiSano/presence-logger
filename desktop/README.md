@@ -1,6 +1,6 @@
 # デスクトップ操作ツール（現地オペレーター用）
 
-工場WiFi「HIME-H-REAP」へ手動で接続し、Oracle(HHC001)への記録を確認するための
+工場WiFiへ手動で接続し、Oracleへの記録を確認するための
 GUIランチャーとスクリプト一式。Raspberry Pi のデスクトップにアイコンとして並べ、
 クリックで端末を開いて操作する。**検知のON/OFFは「接続/切断」に連動**する
 （接続中だけ検知する＝工場にいる時だけ記録する、という設計）。
@@ -14,15 +14,15 @@ GUIランチャーとスクリプト一式。Raspberry Pi のデスクトップ�
 
 | ファイル | 役割 | sudo |
 |---|---|---|
-| `launchers/HIME-H-REAP-接続.desktop` | 工場WiFiに接続 → NTP同期 → 検知開始（繋ぎっぱなし） | 要 |
-| `launchers/HIME-H-REAP-切断.desktop` | 検知停止 → 元のWiFi(`HOME_SSID`)へ戻す | 要 |
-| `launchers/記録モニタ.desktop` | HHC001 への書込をリアルタイム表示 | 不要 |
+| `launchers/工場WiFi-接続.desktop` | 工場WiFiに接続 → NTP同期 → 検知開始（繋ぎっぱなし） | 要 |
+| `launchers/工場WiFi-切断.desktop` | 検知停止 → 元のWiFi(`HOME_SSID`)へ戻す | 要 |
+| `launchers/記録モニタ.desktop` | Oracle への書込をリアルタイム表示 | 不要 |
 | `launchers/直近30件.desktop` | DBを直接SELECTし直近30件を最新順表示 | 不要 |
 | `launchers/パイプライン監視.desktop` | 子Pi→MQTT→Oracle の流れを1画面で追う | 不要 |
 | `launchers/子をこのハブへ付ける.desktop` | 既存の子の引っ越し / 新しい子の登録（会話形式） | 一部 |
 | `launchers/ハブ初期設定.desktop` | USB 展開後の会話形式セットアップ | 要（中で sudo） |
-| `presence-tools/connect-hime-h-reap.sh` | 接続＋時刻同期＋detector起動の実体 | 要 |
-| `presence-tools/disconnect-hime-h-reap.sh` | detector停止＋切断の実体 | 要 |
+| `presence-tools/connect-factory-wifi.sh` | 接続＋時刻同期＋detector起動の実体 | 要 |
+| `presence-tools/disconnect-factory-wifi.sh` | detector停止＋切断の実体 | 要 |
 | `presence-tools/watch-records.sh` + `_render.py` | モニタの実体（detector/bridgeログを整形） | 不要 |
 | `presence-tools/show-recent-records.sh` + `_render_recent.py` | 直近N件の実体（JDBCサイドカー経由でSELECT） | 不要 |
 | `presence-tools/setup-autostart.sh` | 再起動で復活＋起動時は検知OFFにする systemd 設定（1回だけ） | 要 |
@@ -48,6 +48,10 @@ done
 chmod +x ~/Desktop/*.desktop
 ```
 
+工場WiFiの名前(`FACTORY_SSID`)・DB名(`ORACLE_SERVICE`)・NTP(`SNTP_SERVERS`)は、リポジトリ直下の `site.env` が唯一の出どころ。
+アイコン名・画面表示は拠点に依らない汎用名で、拠点の値はスクリプトが `site.env` から表示する
+(`site.env` が読めない／`FACTORY_SSID` が空のときは既定名に落とさず理由を出して止まる)。
+
 前提:
 - `/etc/presence-logger/secrets.env` に `WIFI_PSK_HIMEREAP` と Oracle パスワードが
   設定済みであること（[`../docs/etc-presence-logger.md`](../docs/etc-presence-logger.md) 参照）。
@@ -56,9 +60,9 @@ chmod +x ~/Desktop/*.desktop
 
 ## 使い方（おすすめの順番）
 1. 「記録モニタ」を起動（先に開いておく）
-2. 「HIME-H-REAP に接続」→ パスワード入力（ここで検知も始まる）
+2. 「工場WiFiに接続」→ パスワード入力（ここで検知も始まる）
 3. モニタに `✅ DB書込(NEW)` が流れるのを確認
-4. 終わったら「HIME-H-REAP を切断」（検知も止まり元のWiFiへ戻る）
+4. 終わったら「工場WiFiを切断」（検知も止まり元のWiFiへ戻る）
 
 凡例・トラブル対応の詳細は [`presence-tools/README.txt`](presence-tools/README.txt) を参照。
 

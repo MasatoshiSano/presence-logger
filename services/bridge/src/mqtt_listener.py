@@ -31,26 +31,48 @@ def parse_event_payload(raw: bytes) -> EventPayload:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as e:
         raise ValueError(f"invalid JSON payload: {e}") from e
+    if not isinstance(data, dict):
+        raise ValueError("JSON payload must be an object")
     missing = [k for k in REQUIRED_PAYLOAD_KEYS if k not in data]
     if missing:
         raise ValueError(f"payload missing required keys: {missing}")
-    return EventPayload(
-        event_id=data["event_id"],
-        event_type=data["event"],
-        mk_date=data.get("event_time"),
-        event_time_iso=data.get("event_time_iso"),
-        monotonic_ns=int(data["monotonic_ns"]),
-        wall_clock_synced=bool(data["wall_clock_synced"]),
-        device_id=data["device_id"],
-        score=data.get("score"),
-        schema_version=int(data["schema_version"]),
-    )
+    if data["event"] not in ("ENTER", "EXIT"):
+        raise ValueError("event must be ENTER or EXIT")
+    for key in ("event_id", "device_id"):
+        if not isinstance(data[key], str) or not data[key]:
+            raise ValueError(f"{key} must be a non-empty string")
+    for key in ("event_time", "event_time_iso"):
+        if data.get(key) is not None and not isinstance(data[key], str):
+            raise ValueError(f"{key} must be a string or null")
+    if not isinstance(data["wall_clock_synced"], bool):
+        raise ValueError("wall_clock_synced must be boolean")
+    score = data.get("score")
+    if score is not None and not isinstance(score, int | float):
+        raise ValueError("score must be numeric or null")
+    try:
+        monotonic_ns = int(data["monotonic_ns"])
+        if not 0 <= monotonic_ns <= 2**63 - 1:
+            raise ValueError("monotonic_ns outside SQLite integer range")
+        return EventPayload(
+            event_id=data["event_id"],
+            event_type=data["event"],
+            mk_date=data.get("event_time"),
+            event_time_iso=data.get("event_time_iso"),
+            monotonic_ns=monotonic_ns,
+            wall_clock_synced=bool(data["wall_clock_synced"]),
+            device_id=data["device_id"],
+            score=float(score) if score is not None else None,
+            schema_version=int(data["schema_version"]),
+        )
+    except (TypeError, ValueError, OverflowError) as e:
+        raise ValueError(f"invalid numeric payload field: {e}") from e
 
 
 class BridgeMqttClient:
     def __init__(self, *, client_id: str):
         self._client_id = client_id
         self._client: paho.Client | None = None
+        self._signer = None
         # (topic_filter, qos) pairs replayed on every (re)connect. paho does NOT
         # resend SUBSCRIBE frames after an automatic reconnect, so without this a
         # broker restart or network blip would silently drop every subscription
@@ -61,9 +83,11 @@ class BridgeMqttClient:
         client = paho.Client(client_id=self._client_id, protocol=paho.MQTTv311)
         client.reconnect_delay_set(min_delay=1, max_delay=60)
         client.on_connect = self._on_connect
-        client.connect(host, port, keepalive=keepalive)
-        client.loop_start()
+        # Let the network loop retry even when the broker is absent at boot.
+        # Synchronous connect raises before loop_start on an initial refusal.
+        client.connect_async(host, port, keepalive=keepalive)
         self._client = client
+        client.loop_start()
 
     def _on_connect(self, client, _userdata, _flags, rc) -> None:
         # Fired on the initial connect and on every automatic reconnect. Replaying
@@ -133,11 +157,22 @@ class BridgeMqttClient:
         self._client.message_callback_add(topic_filter, _on_message)
         self._register_subscription(topic_filter, qos=1)
 
+    def set_signer(self, signer) -> None:
+        self._signer = signer
+
+    def _message(self, topic, data):
+        return json.dumps(self._signer(topic, data) if self._signer else data)
+
+    def publish_json(self, topic: str, body: dict) -> None:
+        if self._client is None:
+            raise RuntimeError("mqtt client not connected")
+        self._client.publish(topic, self._message(topic, body), qos=1)
+
     def publish_ack(self, topic: str, *, event_id: str, mk_date_committed: str,
                     committed_at_iso: str) -> None:
         if self._client is None:
             raise RuntimeError("mqtt client not connected")
-        body = json.dumps({
+        body = self._message(topic, {
             "event_id": event_id,
             "mk_date_committed": mk_date_committed,
             "committed_at_iso": committed_at_iso,
@@ -155,7 +190,7 @@ class BridgeMqttClient:
         """
         if self._client is None:
             raise RuntimeError("mqtt client not connected")
-        body = json.dumps({
+        body = self._message(topic, {
             "event_id": event_id,
             "reason": reason,
             "failed_at_iso": failed_at_iso,

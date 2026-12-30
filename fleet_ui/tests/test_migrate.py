@@ -32,8 +32,29 @@ from fleet_ui.migrate import (
     validate_old_host,
 )
 from scripts.tests import nm_vectors
+from scripts.tests.child_tree import FakeChildHost, make_child_tree, tree_signature
 from scripts.tests.nm_readback import _nmcli, _pick, assert_roundtrip
 from scripts.tests.shellhelp import run_bash
+
+
+@pytest.fixture(autouse=True)
+def _no_real_ssh(tmp_path, monkeypatch):
+    """本物の ssh / nmcli が走ったら即失敗。child_reset も tmp_path の外は拒否する。
+
+    take_child 系のテストは必ず偽 runner を渡す。渡し忘れて既定の run_cmd_long に落ちたら、
+    実機の子や旧親へ SSH してしまう。既定引数は定義時に束縛されるので関数の差し替えでは
+    防げない。subprocess.run 側で、ネットワーク・特権系のコマンドだけ止める。"""
+    monkeypatch.setenv("CHILD_RESET_TEST_JAIL", str(tmp_path))
+    real_run = subprocess.run
+    blocked = {"ssh", "ssh-keyscan", "scp", "rsync", "sudo", "systemctl", "systemd-run", "ip"}
+
+    def guarded(cmd, *a, **k):
+        argv0 = os.path.basename(cmd[0]) if isinstance(cmd, list | tuple) and cmd else ""
+        if argv0 in blocked:
+            raise AssertionError(f"本物の {argv0} を呼ぼうとした")
+        return real_run(cmd, *a, **k)
+
+    monkeypatch.setattr(subprocess, "run", guarded)
 
 
 def test_parse_children_conf_skips_comments_and_blank_lines():
@@ -110,7 +131,7 @@ def test_migrate_status_never_returns_the_psk(tmp_path):
     pub = tmp_path / "id_ed25519.pub"
     pub.write_text("ssh-ed25519 AAAA comment\n", encoding="utf-8")
     st = migrate_status(repo=tmp_path, pubkey_path=pub)
-    assert set(st) == {"pubkey", "ap_ssid", "has_psk"}
+    assert set(st) == {"pubkey", "ap_ssid", "has_psk", "factory_ssid"}
     assert st["ap_ssid"] == "sibling-hub"
     assert st["has_psk"] is True
     assert st["pubkey"] == "ssh-ed25519 AAAA comment"
@@ -139,12 +160,15 @@ def _align_readback(gw, *, host_now=None, env_now=None, active="active"):
     )
 
 
-def _recorder(script, *, align=None):
+def _recorder(script, *, align=None, child=None):
     """ssh の remote 文字列を見て、stdout を返す偽 runner。
 
     記録の送り先を揃える ssh(send_target)は script より先に受けて、既定では
     成功の読み戻しを返す。align=callable(gw) で読み戻しを差し替えられる。
+    子のリセット関連(plan/apply/verify・停止・再開)は child(FakeChildHost)が受ける。
+    既定は「何も溜まっていない子」で、すべて成功を返す。
     """
+    child = child or FakeChildHost()
     calls = []
     inputs = []
     align_calls = []
@@ -154,6 +178,9 @@ def _recorder(script, *, align=None):
         inputs.append(input_text or "")
         remote = cmd[-1] if cmd else ""
         joined = " ".join(cmd)
+        reply = child.handle_cmd(cmd, input_text)
+        if reply is not None:
+            return reply
         if "send_target_config.json" in remote:
             m = _ALIGN_GW_RE.search(remote)
             gw = m.group(1) if m else "?"
@@ -164,6 +191,7 @@ def _recorder(script, *, align=None):
     run.calls = calls
     run.inputs = inputs
     run.align_calls = align_calls
+    run.child = child
     return run
 
 
@@ -488,7 +516,7 @@ def test_take_child_wifi_failure_does_not_wait_or_inventory(tmp_path):
     )
     assert not res.ok
     assert "AP" in res.message
-    assert "1 → 3" in res.message
+    assert "1 → 2" in res.message
     assert waited == ["aa:bb:cc:dd:ee:ff"]
     assert "zero2.local" not in inv.read_text(encoding="utf-8")
 
@@ -722,7 +750,7 @@ def _take_script(joined, remote):
     return ""
 
 
-def _take(tmp_path, runner, *, ip="10.42.0.9", gw_line=None, wait_ok=True):
+def _take(tmp_path, runner, *, ip="10.42.0.9", gw_line=None, wait_ok=True, **extra):
     from fleet_ui.provision import StepResult
 
     repo, inv = _take_repo(tmp_path)
@@ -738,6 +766,7 @@ def _take(tmp_path, runner, *, ip="10.42.0.9", gw_line=None, wait_ok=True):
         known_hosts=tmp_path / "known_hosts",
         inventory_path=inv,
         remote_inventory="~/projects/presence-logger/fleet/children.conf",
+        **extra,
     )
     return res, inv
 
@@ -807,3 +836,428 @@ def test_take_child_align_uses_inventory_name_when_ip_unknown(tmp_path):
     assert res.ok, res.message
     (align_cmd,) = runner.align_calls
     assert "pi@zero2.local" in align_cmd
+
+
+# --- 子の滞留データのリセット(Wi-Fi 切替の前に空にする) ---------------------------------------
+
+
+def _kind(cmd):
+    """記録された ssh を工程名に分類する。"""
+    if cmd[0] == "ssh-keyscan":
+        return "keyscan"
+    inner = FakeChildHost.inner(cmd)
+    for needle, name in (
+        ("python3 - plan", "plan"),
+        ("python3 - apply", "apply"),
+        ("python3 - verify", "verify"),
+        ("systemctl stop picamera", "stop"),
+        ("systemctl start picamera", "start"),
+        ("authorized_keys", "key"),
+        ("presence-hub-join-switch", "wifi"),
+        ("send_target_config.json", "align"),
+        ("wlan0/address", "mac"),
+    ):
+        if needle in inner:
+            return name
+    return "other"
+
+
+def _kinds(runner):
+    return [_kind(c) for c in runner.calls]
+
+
+def _nested(cmd):
+    """旧親経由の入れ子 SSH か(旧親へ ssh し、中でさらに ssh)。"""
+    return "172.22.13.17" in " ".join(cmd) and cmd[-1].startswith("ssh ")
+
+
+def test_take_child_resets_before_wifi_and_resumes_after_align(tmp_path):
+    """鍵 → plan → 停止(読み戻し)→ apply → verify(別呼び出し)→ Wi-Fi → align → 再開。"""
+    root = make_child_tree(tmp_path)
+    runner = _recorder(_take_script, child=FakeChildHost(root))
+    res, _inv = _take(tmp_path, runner, ip="10.42.0.9")
+    assert res.ok, res.message
+    k = _kinds(runner)
+    order = [x for x in k if x in ("key", "plan", "stop", "apply", "verify", "wifi", "align", "start")]  # noqa: E501
+    assert order == ["key", "plan", "stop", "apply", "verify", "wifi", "align", "start"]
+    # 消去系は旧親経由(Wi-Fi 切替の前なので旧親から届く)。再開は移ったあとなので直接。
+    for name in ("plan", "stop", "apply", "verify"):
+        (c,) = [c for c in runner.calls if _kind(c) == name]
+        assert _nested(c), f"{name} は旧親経由であるべき"
+    (resume,) = [c for c in runner.calls if _kind(c) == "start"]
+    assert "pi@10.42.0.9" in resume
+    assert not _nested(resume)
+    # stdin は child_reset.py の本文。plan/apply/verify は別々の呼び出し
+    assert runner.child.stdin_seen == [crr_script()] * 3
+    # 疑似の子は実際に空になり、K は残る
+    assert not (root / "home" / "pi" / "outbox" / "a.csv").exists()
+    assert (root / "home" / "pi" / "sent" / "old.csv").exists()
+    assert runner.child.states == {u: "active" for u in runner.child.states}
+
+
+def crr_script():
+    from fleet_ui import child_reset_remote
+
+    return child_reset_remote.load_script()
+
+
+def test_take_child_success_message_has_measured_counts(tmp_path):
+    root = make_child_tree(tmp_path)
+    runner = _recorder(_take_script, child=FakeChildHost(root))
+    res, _inv = _take(tmp_path, runner)
+    assert res.ok, res.message
+    assert "未送信の記録を消しました" in res.message
+    assert "3 行" in res.message  # plan の実測。推測の数字ではない
+
+
+def test_take_child_with_nothing_to_reset_still_succeeds(tmp_path):
+    root = make_child_tree(
+        tmp_path, outbox=False, nacked=False, ackdb_pending=None, send_logs=False
+    )
+    runner = _recorder(_take_script, child=FakeChildHost(root))
+    res, inv = _take(tmp_path, runner)
+    assert res.ok, res.message
+    assert "なし" in res.message
+    assert "zero2.local" in inv.read_text(encoding="utf-8")
+
+
+def test_take_child_does_not_switch_wifi_when_verify_finds_leftovers(tmp_path):
+    root = make_child_tree(tmp_path)
+    child = FakeChildHost(root, regrow=True)  # 消した直後に書き手が書き戻す
+    runner = _recorder(_take_script, child=child)
+    res, inv = _take(tmp_path, runner)
+    assert not res.ok
+    k = _kinds(runner)
+    assert "wifi" not in k
+    assert "align" not in k
+    assert "keyscan" not in k
+    assert k[-1] == "start"
+    assert _nested(runner.calls[-1])  # まだ旧親の側に居るので旧親経由で戻す
+    assert "Wi-Fi は切り替えていません" in res.message
+    assert "記録の一部は消えている可能性" in res.message
+    assert "zero2.local" not in inv.read_text(encoding="utf-8")
+
+
+def test_take_child_does_not_apply_when_stop_is_not_confirmed(tmp_path):
+    root = make_child_tree(tmp_path)
+    before = sorted(p.name for p in (root / "home" / "pi" / "outbox").iterdir())
+    runner = _recorder(_take_script, child=FakeChildHost(root, stop_fails=True))
+    res, _inv = _take(tmp_path, runner)
+    assert not res.ok
+    k = _kinds(runner)
+    assert "apply" not in k
+    assert "verify" not in k
+    assert "wifi" not in k
+    assert "送信を止められませんでした" in res.message
+    assert sorted(p.name for p in (root / "home" / "pi" / "outbox").iterdir()) == before
+
+
+def test_take_child_plan_failure_stops_before_touching_services_or_wifi(tmp_path):
+    root = make_child_tree(tmp_path)
+    runner = _recorder(_take_script, child=FakeChildHost(root, truncate=("plan",)))
+    res, _inv = _take(tmp_path, runner)
+    assert not res.ok
+    k = _kinds(runner)
+    assert "stop" not in k
+    assert "wifi" not in k
+    assert "Wi-Fi は切り替えていません" in res.message
+
+
+def test_take_child_wifi_failure_resumes_via_old_parent_and_says_records_are_gone(tmp_path):
+    root = make_child_tree(tmp_path)
+    runner = _recorder(_take_script, child=FakeChildHost(root))
+    res, _inv = _take(tmp_path, runner, wait_ok=False)
+    assert not res.ok
+    k = _kinds(runner)
+    assert k.index("verify") < k.index("wifi") < len(k) - 1
+    assert k[-1] == "start"
+    assert _nested(runner.calls[-1])
+    assert "消去済み" in res.message
+    assert "1 → 2" in res.message
+
+
+def test_take_child_wifi_failure_and_resume_failure_says_power_cycle(tmp_path):
+    root = make_child_tree(tmp_path)
+    child = FakeChildHost(root, start_fails=True)
+    runner = _recorder(_take_script, child=child)
+    res, _inv = _take(tmp_path, runner, wait_ok=False)
+    assert not res.ok
+    assert "消去済み" in res.message
+    assert "電源を入れ直せば撮影は再開" in res.message
+
+
+def test_take_child_resumes_services_even_when_align_fails(tmp_path):
+    root = make_child_tree(tmp_path)
+    child = FakeChildHost(root)
+    runner = _recorder(
+        _take_script, child=child, align=lambda gw: _align_readback(gw, host_now="10.42.0.1")
+    )
+    res, _inv = _take(tmp_path, runner, ip="10.42.1.9", gw_line="AP_GW_IP=10.42.1.1")
+    assert not res.ok
+    assert "記録が届きません" in res.message
+    assert _kinds(runner)[-1] == "start"  # 撮影を止めたままにしない
+    assert not _nested(runner.calls[-1])
+
+
+def test_take_child_fails_when_services_do_not_come_back_after_move(tmp_path):
+    root = make_child_tree(tmp_path)
+    child = FakeChildHost(root)
+    runner = _recorder(_take_script, child=child)
+    orig = child.handle
+
+    def handle(inner, input_text=None):
+        if "systemctl start picamera" in inner:
+            child.calls.append(("start", inner))
+            return "".join(f"SERVICE_STATE={u}=failed\n" for u in child.states)
+        return orig(inner, input_text)
+
+    child.handle = handle
+    res, _inv = _take(tmp_path, runner)
+    assert not res.ok
+    assert "撮影と送信が止まっています" in res.message
+    assert "電源を入れ直して" in res.message
+    assert "消しました" in res.message  # 消去できたこと自体は伝える
+
+
+def test_reset_plan_sends_only_the_plan_and_nothing_that_changes(tmp_path):
+    root = make_child_tree(tmp_path)
+    runner = _recorder(_take_script, child=FakeChildHost(root))
+    from fleet_ui.migrate import reset_plan, reset_plan_payload
+
+    r = reset_plan("172.22.13.17", "zero2", runner=runner)
+    assert r.ok, r.message
+    assert _kinds(runner) == ["plan"]
+    assert all(
+        w not in " ".join(c) for c in runner.calls
+        for w in ("systemctl", "apply", "verify", "rm ", "nmcli", "authorized_keys")
+    )
+    assert "3 行" in r.message
+    payload = reset_plan_payload("172.22.13.17", "zero2", runner=runner)
+    assert payload["ok"]
+    assert payload["total"] > 0
+    assert payload["plan"]["OUTBOX_LINES"] == "3"
+    assert any(f["action"] == "mark-sent" for f in payload["files"])
+    # 木は 1 バイトも変わっていない
+    assert (root / "home" / "pi" / "outbox" / "a.csv").exists()
+
+
+def test_reset_plan_payload_when_unreadable_does_not_guess_a_number(tmp_path):
+    root = make_child_tree(tmp_path)
+    runner = _recorder(_take_script, child=FakeChildHost(root, truncate=("plan",)))
+    from fleet_ui.migrate import reset_plan_payload
+
+    payload = reset_plan_payload("172.22.13.17", "zero2", runner=runner)
+    assert payload["ok"] is False
+    assert payload["total"] is None
+    assert payload["summary"] == "件数は確認できません"
+
+
+def test_reset_plan_rejects_unsafe_input_without_ssh():
+    from fleet_ui.migrate import reset_plan
+
+    calls = []
+    assert not reset_plan("-oProxyCommand=x", "zero2", runner=lambda c: calls.append(c)).ok
+    assert not reset_plan("172.22.13.17", "z; rm", runner=lambda c: calls.append(c)).ok
+    assert calls == []
+
+
+# --- 別の拠点か: 工場のWi-Fi名で自動判定 / 同じ拠点なら未送信の記録を引き継ぐ ---------------------------  # noqa: E501
+
+
+def _profiles_yaml(*keys):
+    body = "".join(f"  {k}:\n    description: x\n" for k in keys)
+    return "profiles:\n" + body
+
+
+@pytest.mark.parametrize(
+    ("keys", "hub", "want"),
+    [
+        (["FAC-A"], "FAC-A", "same"),
+        (["FAC-B"], "FAC-A", "different"),
+        (["fac-a"], "FAC-A", "different"),  # SSID は大文字小文字を区別する
+        (["FAC-A", "FAC-B"], "FAC-A", "unknown"),  # キーが複数なら決められない
+        ([], "FAC-A", "unknown"),
+        (None, "FAC-A", "unknown"),  # 読めない
+        (["FAC-A"], "", "unknown"),  # このハブ側が読めない
+    ],
+)
+def test_judge_site_rule(keys, hub, want):
+    from fleet_ui.migrate import judge_site
+
+    assert judge_site(keys, hub) == want
+
+
+def test_profile_keys_reads_only_the_profiles_mapping():
+    from fleet_ui.migrate import profile_keys
+
+    assert profile_keys(_profiles_yaml("FAC-A")) == ["FAC-A"]
+    assert profile_keys(_profiles_yaml("A", "B")) == ["A", "B"]
+    for bad in ("", "not: [valid", "- a\n- b\n", "profiles: 3\n", "other: {}\n"):
+        assert profile_keys(bad) is None
+
+
+def _judge(tmp_path, reply, *, hub_line="FACTORY_SSID=FAC-A"):
+    from fleet_ui.migrate import judge_old_site
+
+    repo = tmp_path / "hub"
+    repo.mkdir(exist_ok=True)
+    if hub_line is not None:
+        (repo / "site.env").write_text(hub_line + "\n", encoding="utf-8")
+    calls = []
+
+    def runner(cmd, input_text=None):
+        calls.append(cmd)
+        return reply
+
+    return judge_old_site("172.22.13.17", repo=repo, runner=runner), calls
+
+
+def test_judge_old_site_same_and_different(tmp_path):
+    got, calls = _judge(tmp_path, _profiles_yaml("FAC-A"))
+    assert got["verdict"] == "same"
+    assert got["hub_ssid"] == "FAC-A"
+    # 読むだけ。旧親の設定ファイルを cat する 1 回の ssh しか出さない
+    assert len(calls) == 1
+    assert "profiles.yaml" in calls[0][-1]
+    cmd = calls[0][-1].replace("2>/dev/null", "")
+    assert "rm " not in cmd
+    assert ">" not in cmd
+    got, _ = _judge(tmp_path, _profiles_yaml("FAC-B"))
+    assert got["verdict"] == "different"
+    assert got["old_keys"] == ["FAC-B"]
+
+
+@pytest.mark.parametrize("reply", ["", "garbage: [", _profiles_yaml("A", "B")])
+def test_judge_old_site_unreadable_or_ambiguous_is_unknown(tmp_path, reply):
+    got, _ = _judge(tmp_path, reply)
+    assert got["ok"] is True
+    assert got["verdict"] == "unknown"
+
+
+def test_judge_old_site_without_hub_factory_ssid_is_unknown(tmp_path):
+    got, _ = _judge(tmp_path, _profiles_yaml("FAC-A"), hub_line="AP_SSID=x")
+    assert got["verdict"] == "unknown"
+    assert got["hub_ssid"] == ""
+    assert "FACTORY_SSID" in got["message"]
+
+
+def test_judge_old_site_rejects_unsafe_host_without_ssh():
+    from fleet_ui.migrate import judge_old_site
+
+    got = judge_old_site("host; rm -rf /", runner=lambda *a, **k: pytest.fail("ssh を呼んだ"))
+    assert got["ok"] is False
+    assert got["verdict"] == "unknown"
+
+
+def test_take_child_keep_does_not_stop_erase_or_restart_anything(tmp_path):
+    """同じ拠点(keep): plan も停止も消去も再開もしない。未送信の記録はそのまま。"""
+    root = make_child_tree(tmp_path)
+    before = tree_signature(root)
+    runner = _recorder(_take_script, child=FakeChildHost(root))
+    res, inv = _take(tmp_path, runner, ip="10.42.0.9", unsent="keep")
+    assert res.ok, res.message
+    k = _kinds(runner)
+    assert not {"plan", "stop", "apply", "verify", "start"} & set(k)
+    order = [x for x in k if x in ("key", "wifi", "align")]
+    assert order == ["key", "wifi", "align"]
+    assert runner.child.stdin_seen == []  # child_reset.py の本文を子へ流していない
+    assert tree_signature(root) == before  # 疑似の子は 1 バイトも変わらない
+    assert "未送信の記録も引き継ぎました" in res.message
+    assert "zero2.local" in inv.read_text(encoding="utf-8")
+
+
+def test_take_child_keep_wifi_failure_says_records_were_not_touched(tmp_path):
+    root = make_child_tree(tmp_path)
+    runner = _recorder(_take_script, child=FakeChildHost(root))
+    res, _inv = _take(tmp_path, runner, unsent="keep", wait_ok=False)
+    assert not res.ok
+    assert "未送信の記録は消していません" in res.message
+    assert "start" not in _kinds(runner)
+
+
+def test_take_child_default_is_discard_and_bad_value_is_refused(tmp_path):
+    root = make_child_tree(tmp_path)
+    runner = _recorder(_take_script, child=FakeChildHost(root))
+    res, _inv = _take(tmp_path, runner)  # 指定なし = 消す側(迷ったら漏らさない)
+    assert res.ok
+    assert "apply" in _kinds(runner)
+    runner = _recorder(_take_script, child=FakeChildHost(root))
+    (tmp_path / "second").mkdir()
+    res, _inv = _take(tmp_path / "second", runner, unsent="whatever")
+    assert not res.ok
+    assert runner.calls == []
+
+
+# --- 子の authorized_keys の末尾が改行でないとき(新旧どちらの鍵も無効になる) ---------------------
+
+
+def _key_inner_for(tmp_path, pubkey):
+    """take_child が子へ送るシェルの1行(入れ子 ssh の引数)を取り出す。"""
+    import shlex
+
+    repo = tmp_path / "new"
+    (repo / ".kit").mkdir(parents=True)
+    (repo / ".kit" / "ap-join.env").write_text(
+        "AP_SSID=sibling-hub\nWIFI_AP_PSK=pskpskpsk\n", encoding="utf-8"
+    )
+    inv = repo / "fleet" / "children.conf"
+    inv.parent.mkdir()
+    inv.write_text("# empty\n", encoding="utf-8")
+
+    def script(joined, remote):
+        if joined.startswith("ssh") and "cat " in remote and "children.conf" in remote:
+            return f"zero2\n{CAT_OK}\n"
+        if "wlan0/address" in remote or "wlan0/address" in joined:
+            return "aa:bb:cc:dd:ee:ff\n"
+        if "authorized_keys" in remote:
+            return f"{KEY_OK}\n"
+        if "presence-hub-join" in remote or "connection up" in remote:
+            return f"{WIFI_OK}\n"
+        return ""
+
+    runner = _recorder(script)
+    known = tmp_path / "known_hosts"
+    known.write_text("", encoding="utf-8")
+    take_child(
+        old_host="172.22.13.17", entry="zero2", repo=repo, pubkey=pubkey, runner=runner,
+        wait_fn=lambda mac, **kw: __import__("fleet_ui.provision", fromlist=["x"]).StepResult(
+            ok=True, message="復帰", output="10.42.0.9"),
+        known_hosts=known, inventory_path=inv,
+        remote_inventory="~/projects/presence-logger/fleet/children.conf",
+    )
+    for c in runner.calls:
+        remote = c[-1]
+        if "authorized_keys" in remote and "umask 077" in remote:
+            # 外側の ssh ... 'ssh ... pi@zero2 <inner>' の <inner> を取り出す
+            return shlex.split(remote)[-1]
+    raise AssertionError("鍵を入れるシェルが送られていない")
+
+
+def _run_key_inner(inner, home):
+    import os
+    import subprocess
+
+    env = dict(os.environ, HOME=str(home))
+    return subprocess.run(  # noqa: S603, S607
+        ["bash", "-c", inner], env=env, capture_output=True, text=True  # noqa: S607
+    )
+
+
+@pytest.mark.parametrize("existing", [None, "", "ssh-ed25519 AAAA old1\nssh-ed25519 AAAA old2",
+                                      "ssh-ed25519 AAAA old1\n"])
+@pytest.mark.parametrize("pubkey", ["ssh-ed25519 AAAA newhub", "ssh-ed25519 AAAA it's #1 \"x\" $y"])
+def test_key_shell_keeps_one_key_per_line(tmp_path, existing, pubkey):
+    inner = _key_inner_for(tmp_path / "w", pubkey)
+    home = tmp_path / "home"
+    home.mkdir()
+    keys = home / ".ssh" / "authorized_keys"
+    if existing is not None:
+        keys.parent.mkdir()
+        keys.write_text(existing, encoding="utf-8")
+    for _ in range(2):  # 冪等
+        proc = _run_key_inner(inner, home)
+        assert KEY_OK in proc.stdout, proc.stderr
+    lines = keys.read_text("utf-8").split("\n")
+    assert lines[-1] == ""
+    want = [x for x in (existing or "").split("\n") if x] + [pubkey]
+    assert lines[:-1] == want

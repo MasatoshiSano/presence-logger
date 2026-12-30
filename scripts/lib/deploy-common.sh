@@ -22,7 +22,7 @@ KEEP_BACKUPS="${KEEP_BACKUPS:-5}"
 
 # 子アプリの「正」= リポジトリ child/ 配下。~ 直下(flat)へ配る。
 # runtime 状態(send_target_state.json / logs 等)は *絶対に* 触らない → 一覧に入れない。
-CHILD_CODE_FILES=(Picamera.py web_server.py child-csv-to-mqtt.py index.html ack_delivery.py)
+CHILD_CODE_FILES=(Picamera.py web_server.py child-csv-to-mqtt.py index.html ack_delivery.py clock_sync.py hub_identity.py)
 
 # フリート共通の設定。全機体で同じ値であるべきものだけを置く。
 # 子のWeb UIからも編集できるため、配布は --with-shared-config 指定時のみ(既定は配らない)。
@@ -223,19 +223,19 @@ child_model_ready() {
   return 0
 }
 
-# 層3(任意): E2E データ経路確認。/send_logs_now で1回送信し /send_target_status を見る。
-#   600s待たずに「送信が通るか」を確認できる。VERIFY_E2E=1 のときだけ呼ぶ想定。
+# 層3(任意): E2E データ経路確認。今回の要求でOracle保存ACKを得た件数を確認。
+#   対象が0件の場合は経路を検証できない。VERIFY_E2E=1 のときだけ呼ぶ。
 child_e2e_send_check() {
   local url="http://$CHILD_AP_IP:$CHILD_WEB_PORT"
   log "E2E 送信確認 (/send_logs_now)"
-  curl -sf -m 20 "$url/send_logs_now" -o /dev/null \
+  local result
+  result="$(curl -sf -m 120 -X POST "$url/send_logs_now")" \
     || { warn "/send_logs_now 呼び出し失敗"; return 1; }
-  sleep 3
-  local ss; ss="$(curl -sf -m 5 "$url/send_target_status" 2>/dev/null || true)"
-  # 成功/success のみを合格とする（"送信失敗" を誤って合格にしないため 送信 単体は使わない）
-  printf '%s' "$ss" | grep -qiE '"last_result"[[:space:]]*:[[:space:]]*"[^"]*(成功|success|ok)' \
-    || { warn "送信結果が確認できない/失敗: ${ss:-<no response>}"; return 1; }
-  ok "E2E 送信OK"
+  printf '%s' "$result" | python3 -c 'import json, sys
+r = json.load(sys.stdin)
+raise SystemExit(0 if r.get("success") is True and type(r.get("sent")) is int and r["sent"] > 0 else 1)' \
+    || { warn "Oracle保存完了を今回の送信で確認できません"; return 1; }
+  ok "E2E Oracle保存確認OK"
   return 0
 }
 

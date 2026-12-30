@@ -1,6 +1,8 @@
 """ターミナル用 child_cli の検証。PSK を標準出力へ出さない。"""
 import json
 
+import pytest
+
 from fleet_ui import child_cli
 
 
@@ -75,8 +77,8 @@ def test_candidates_skips_unverified_and_known(monkeypatch, capsys):
         child_cli,
         "classify",
         lambda *a, **k: [
-            SimpleNamespace(kind="known", ip="10.42.0.10", mac="aa:bb:cc:dd:ee:ff", entry="zero2.local"),
-            SimpleNamespace(kind="unverified", ip="10.42.0.20", mac="11:22:33:44:55:66", entry=None),
+            SimpleNamespace(kind="known", ip="10.42.0.10", mac="aa:bb:cc:dd:ee:ff", entry="zero2.local"),  # noqa: E501
+            SimpleNamespace(kind="unverified", ip="10.42.0.20", mac="11:22:33:44:55:66", entry=None),  # noqa: E501
         ],
     )
     monkeypatch.setattr(child_cli.provision, "probe_hostname", lambda ip, **k: "drifted")
@@ -240,3 +242,120 @@ def test_align_bad_site_env_gw_fails_before_ssh(monkeypatch, capsys):
 def test_align_is_listed_in_usage(capsys):
     assert child_cli.main([]) == 2
     assert "align" in capsys.readouterr().err
+
+
+# --- reset-plan: 子の未送信の記録を数えるだけ(何も変えない) ----------------------------------
+
+
+def _run_reset_plan(monkeypatch, tmp_path, argv, *, child=None, root=None):
+    """child_cli reset-plan を、疑似の子(本物の child_reset.py + 疑似ツリー)に対して動かす。"""
+    from fleet_ui import migrate, provision
+    from scripts.tests.child_tree import FakeChildHost
+
+    monkeypatch.setenv("CHILD_RESET_TEST_JAIL", str(tmp_path))
+    host = child or FakeChildHost(root)
+    seen = []
+
+    def runner(cmd, input_text=None):
+        seen.append(cmd)
+        reply = host.handle_cmd(cmd, input_text)
+        assert reply is not None, f"想定外のコマンド(変更系かもしれない): {cmd[-1]}"
+        return reply
+
+    real_via_old = migrate.reset_plan_payload
+    real_direct = provision.reset_plan_payload
+    monkeypatch.setattr(
+        child_cli.migrate, "reset_plan_payload", lambda *a, **k: real_via_old(*a, runner=runner)
+    )
+    monkeypatch.setattr(
+        child_cli.provision, "reset_plan_payload", lambda *a, **k: real_direct(*a, runner=runner)
+    )
+    return seen, host
+
+
+def test_reset_plan_returns_json_and_sends_nothing_that_changes(monkeypatch, tmp_path, capsys):
+    from scripts.tests.child_tree import make_child_tree
+
+    root = make_child_tree(tmp_path)
+    seen, host = _run_reset_plan(monkeypatch, tmp_path, [], root=root)
+    assert child_cli.main(["reset-plan", "172.22.13.17", "zero2"]) == 0
+    body = json.loads(capsys.readouterr().out)
+    assert body["ok"] is True
+    assert body["total"] > 0
+    assert body["plan"]["OUTBOX_LINES"] == "3"
+    assert "3 行" in body["summary"]
+    assert any(f["action"] == "mark-sent" for f in body["files"])
+    assert host.kinds() == ["plan"]  # stop / apply / verify / start を含まない
+    assert len(seen) == 1
+    assert (root / "home" / "pi" / "outbox" / "a.csv").exists()  # 何も消えていない
+
+
+def test_reset_plan_direct_counts_via_the_hub(monkeypatch, tmp_path, capsys):
+    from scripts.tests.child_tree import make_child_tree
+
+    root = make_child_tree(tmp_path)
+    seen, host = _run_reset_plan(monkeypatch, tmp_path, [], root=root)
+    assert child_cli.main(["reset-plan", "--direct", "10.42.1.9"]) == 0
+    body = json.loads(capsys.readouterr().out)
+    assert body["ok"]
+    assert body["total"] > 0
+    assert host.kinds() == ["plan"]
+    assert "pi@10.42.1.9" in seen[0]
+
+
+def test_reset_plan_unreadable_has_null_total_and_no_guessed_number(monkeypatch, tmp_path, capsys):
+    from scripts.tests.child_tree import FakeChildHost, make_child_tree
+
+    root = make_child_tree(tmp_path)
+    _run_reset_plan(monkeypatch, tmp_path, [], child=FakeChildHost(root, truncate=("plan",)))
+    assert child_cli.main(["reset-plan", "172.22.13.17", "zero2"]) == 1
+    body = json.loads(capsys.readouterr().out)
+    assert body["ok"] is False
+    assert body["total"] is None
+    assert body["summary"] == "件数は確認できません"
+
+
+def test_reset_plan_without_args_is_not_ok_and_runs_nothing(capsys):
+    assert child_cli.main(["reset-plan"]) == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+    assert child_cli.main(["reset-plan", "--direct"]) == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+
+def test_reset_plan_is_listed_in_usage(capsys):
+    assert child_cli.main([]) == 2
+    assert "reset-plan" in capsys.readouterr().err
+
+
+def test_take_flags_choose_keep_or_discard_and_default_discards(monkeypatch, capsys):
+    got = []
+    monkeypatch.setattr(
+        child_cli.migrate, "take_payload",
+        lambda old, entry, **k: (got.append(k.get("unsent")), {"ok": True, "message": "x"})[1],
+    )
+    assert child_cli.main(["take", "172.22.13.17", "zero2"]) == 0
+    assert child_cli.main(["take", "172.22.13.17", "zero2", "--keep-unsent"]) == 0
+    assert child_cli.main(["take", "172.22.13.17", "zero2", "--discard-unsent"]) == 0
+    capsys.readouterr()
+    assert got == ["discard", "keep", "discard"]  # 指定が無ければ消す側(迷ったら漏らさない)
+
+
+def test_take_rejects_unknown_or_conflicting_flags(monkeypatch, capsys):
+    monkeypatch.setattr(
+        child_cli.migrate, "take_payload", lambda *a, **k: pytest.fail("実行してはいけない")
+    )
+    for args in (["--bogus"], ["--keep-unsent", "--discard-unsent"]):
+        assert child_cli.main(["take", "172.22.13.17", "zero2", *args]) == 1
+        assert json.loads(capsys.readouterr().out)["ok"] is False
+
+
+def test_judge_site_dispatches_and_requires_a_host(monkeypatch, capsys):
+    monkeypatch.setattr(
+        child_cli.migrate, "judge_old_site",
+        lambda host, **k: {"ok": True, "verdict": "same", "message": host, "hub_ssid": "A",
+                           "old_keys": ["A"]},
+    )
+    assert child_cli.main(["judge-site", "172.22.13.17"]) == 0
+    assert json.loads(capsys.readouterr().out)["verdict"] == "same"
+    assert child_cli.main(["judge-site"]) == 1
+    assert json.loads(capsys.readouterr().out)["verdict"] == "unknown"

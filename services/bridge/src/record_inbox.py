@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS record_inbox (
   retry_count         INTEGER NOT NULL DEFAULT 0,
   next_retry_at_iso   TEXT,
   last_error          TEXT,
-  failed_at_iso       TEXT
+  failed_at_iso       TEXT,
+  target_profile      TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_record_inbox_status_retry
   ON record_inbox(status, next_retry_at_iso);
@@ -72,7 +73,7 @@ CREATE INDEX IF NOT EXISTS idx_record_inbox_status_retry
 COMMIT;
 """
 
-PRAGMAS = ["PRAGMA journal_mode = WAL", "PRAGMA synchronous = NORMAL"]
+PRAGMAS = ["PRAGMA journal_mode = WAL", "PRAGMA synchronous = FULL"]
 
 
 @dataclass
@@ -93,6 +94,7 @@ class RecordInboxEvent:
     next_retry_at_iso: str | None
     last_error: str | None
     failed_at_iso: str | None = None
+    target_profile: str | None = None
 
 
 class RecordInboxRepository:
@@ -106,6 +108,11 @@ class RecordInboxRepository:
                 c.execute(p)
             c.executescript(SCHEMA)
             self._migrate_add_failed_status(c)
+            columns = {row[1] for row in c.execute("PRAGMA table_info(record_inbox)")}
+            if "target_profile" not in columns:
+                c.execute("ALTER TABLE record_inbox ADD COLUMN target_profile TEXT")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_record_business ON record_inbox "
+                      "(target_profile,mk_date,sta_no1,sta_no2,sta_no3,t1_status)")
 
     @staticmethod
     def _migrate_add_failed_status(c: sqlite3.Connection) -> None:
@@ -117,6 +124,7 @@ class RecordInboxRepository:
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.path, isolation_level=None)
+        conn.execute("PRAGMA synchronous = FULL")
         conn.row_factory = sqlite3.Row
         try:
             yield conn
@@ -129,14 +137,40 @@ class RecordInboxRepository:
                 """
                 INSERT INTO record_inbox (event_id, mk_date, sta_no1, sta_no2, sta_no3,
                   t1_status, device_id, raw_payload, status, received_at_iso, sent_at_iso,
-                  mk_date_committed, retry_count, next_retry_at_iso, last_error)
+                  mk_date_committed, retry_count, next_retry_at_iso, last_error, target_profile, failed_at_iso)
                 VALUES (:event_id, :mk_date, :sta_no1, :sta_no2, :sta_no3,
                   :t1_status, :device_id, :raw_payload, :status, :received_at_iso, :sent_at_iso,
-                  :mk_date_committed, :retry_count, :next_retry_at_iso, :last_error)
+                  :mk_date_committed, :retry_count, :next_retry_at_iso,
+                  :last_error, :target_profile, :failed_at_iso)
                 ON CONFLICT(event_id) DO NOTHING
                 """,
                 asdict(e),
             )
+
+    def pin_target(self, event_id: str, profile: str) -> str | None:
+        with self._conn() as c:
+            c.execute("UPDATE record_inbox SET target_profile=? "
+                      "WHERE event_id=? AND target_profile IS NULL", (profile, event_id))
+            row = c.execute("SELECT target_profile FROM record_inbox WHERE event_id=?",
+                            (event_id,)).fetchone()
+            return row[0] if row else None
+
+    def conflicting_business_id(self, rec: RecordInboxEvent, profile: str) -> str | None:
+        with self._conn() as c:
+            # The first durable row owns this logical Oracle key, including while its
+            # commit outcome is unknown. Later distinct IDs must never steal its ACK.
+            row = c.execute("SELECT event_id FROM record_inbox WHERE target_profile=? "
+                            "AND mk_date=? AND sta_no1=? AND sta_no2=? AND sta_no3=? "
+                            "AND t1_status=? ORDER BY rowid ASC LIMIT 1",
+                            (profile, rec.mk_date, rec.sta_no1, rec.sta_no2,
+                             rec.sta_no3, rec.t1_status)).fetchone()
+            return row[0] if row and row[0] != rec.event_id else None
+
+    def refresh_pending_payload(self, rec: RecordInboxEvent) -> None:
+        with self._conn() as c:
+            c.execute("UPDATE record_inbox SET raw_payload=? "
+                      "WHERE event_id=? AND status='received'",
+                      (rec.raw_payload,rec.event_id))
 
     def mark_sent(self, event_id: str, *, mk_date_committed: str, sent_at_iso: str) -> None:
         with self._conn() as c:
@@ -168,16 +202,21 @@ class RecordInboxRepository:
                 (retry_count, next_retry_at_iso, last_error, event_id),
             )
 
-    def iter_received_due(self, *, now_iso: str) -> Iterator[RecordInboxEvent]:
+    def iter_received_due(self, *, now_iso: str, limit: int | None = None,
+                          target_profile: str | None = None,
+                          include_unassigned: bool = False) -> Iterator[RecordInboxEvent]:
         with self._conn() as c:
             cur = c.execute(
                 """
                 SELECT * FROM record_inbox
                 WHERE status='received'
+                  AND (? IS NULL OR target_profile=? OR (? AND target_profile IS NULL))
                   AND (next_retry_at_iso IS NULL OR next_retry_at_iso <= ?)
-                ORDER BY received_at_iso ASC
+                ORDER BY received_at_iso ASC, event_id ASC
+                LIMIT ?
                 """,
-                (now_iso,),
+                (target_profile, target_profile, include_unassigned, now_iso,
+                 limit if limit is not None else -1),
             )
             for row in cur.fetchall():
                 yield self._row(row)
@@ -210,26 +249,20 @@ class RecordInboxRepository:
             return drop
 
     def ring_evict(self, *, max_rows: int) -> int:
-        deleted = 0
+        """Enforce the soft row limit by evicting only confirmed saves."""
         with self._conn() as c:
             current = c.execute("SELECT COUNT(*) FROM record_inbox").fetchone()[0]
             to_delete = max(0, current - max_rows)
-            for status in ("sent", "failed", "received"):
-                if to_delete == 0:
-                    break
-                cur = c.execute(
-                    "SELECT event_id FROM record_inbox WHERE status=? "
-                    "ORDER BY received_at_iso ASC LIMIT ?",
-                    (status, to_delete),
-                )
-                ids = [r[0] for r in cur.fetchall()]
-                if ids:
-                    c.executemany(
-                        "DELETE FROM record_inbox WHERE event_id=?", [(i,) for i in ids]
-                    )
-                    deleted += len(ids)
-                    to_delete -= len(ids)
-        return deleted
+            rows = c.execute(
+                "SELECT event_id FROM record_inbox WHERE status='sent' "
+                "ORDER BY received_at_iso ASC LIMIT ?",
+                (to_delete,),
+            ).fetchall()
+            c.executemany(
+                "DELETE FROM record_inbox WHERE event_id=? AND status='sent'",
+                [(row[0],) for row in rows],
+            )
+            return len(rows)
 
     @staticmethod
     def _row(row: sqlite3.Row) -> RecordInboxEvent:
@@ -250,4 +283,5 @@ class RecordInboxRepository:
             next_retry_at_iso=row["next_retry_at_iso"],
             last_error=row["last_error"],
             failed_at_iso=row["failed_at_iso"],
+            target_profile=row["target_profile"],
         )

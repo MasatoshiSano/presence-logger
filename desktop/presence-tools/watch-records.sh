@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # watch-records.sh
-# 接続中に「実際に何が HHC001 へ書き込まれているか」をリアルタイム表示する。
+# 接続中に「実際に何が Oracle(site.env の ORACLE_SERVICE)へ書き込まれているか」をリアルタイム表示する。
 #   detector(ENTER/EXIT検知) と bridge(DB書込) を1画面に流す。
 #   event_id を突き合わせ、DB書込の行にも 🟢ENTER / 🔴EXIT を表示する。
 #   1行 = 1イベント。✅DB書込(NEW) が Oracle に実際に入った行。終了は Ctrl-C。
@@ -8,19 +8,25 @@
 # 使い方:  bash watch-records.sh [SINCE=30s]
 set -uo pipefail
 
-HUB_MODE="${HUB_MODE:-0}"
+# HUB_MODE は main で site_names_load の「後」に既定値(0)を入れる。ここで先に入れると
+# 環境変数扱いになり、site.env の HUB_MODE=1 が読み飛ばされる(関数側は ${HUB_MODE:-0} で読む)。
 
 watch_containers() {
-    [ "$HUB_MODE" = "1" ] || printf 'presence-detector\n'
+    [ "${HUB_MODE:-0}" = "1" ] || printf 'presence-detector\n'
     printf 'presence-bridge\n'
 }
 
 main() {
-    # site.env があれば読む(HUB_MODE / HOME_SSID / PROFILE_NAME 等)。
-    # 無い機体でも従来どおり動くよう、失敗は無視する。
-    _SITE_ENV="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/site.env"
-    # shellcheck disable=SC1090
-    [ -f "$_SITE_ENV" ] && { set -a; source "$_SITE_ENV"; set +a; }
+    # 拠点ごとの名前は site.env が唯一の出どころ。ツールはデスクトップへコピーされて
+    # リポジトリの外から動くので、リポジトリを探してからその site.env を読む。
+    # shellcheck source=desktop/presence-tools/_find-repo.sh
+    source "$(dirname "${BASH_SOURCE[0]}")/_find-repo.sh"
+    PRESENCE_REPO="$(presence_repo_dir)" || exit 1
+    # shellcheck source=scripts/lib/site-names.sh
+    source "$PRESENCE_REPO/scripts/lib/site-names.sh"
+    _SITE_ENV="${PRESENCE_SITE_ENV:-$PRESENCE_REPO/site.env}"
+    site_names_load "$_SITE_ENV" || true
+    site_names_require_factory "$_SITE_ENV" || exit 1
     HUB_MODE="${HUB_MODE:-0}"
 
     DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -33,7 +39,7 @@ main() {
     echo "   現在のSSID : ${SSID:-(不明)}"
     echo "   凡例: 🟢ENTER 🔴EXIT / 📥受信 ✅DB書込(NEW) ➖重複skip ❌失敗"
     echo "        [🟢/🔴] は その書き込みが 入室/退室 どちらかを表します"
-    echo "   ※SSIDが HIME-H-REAP のときだけ「DB書込」が出ます"
+    echo "   ※SSIDが ${FACTORY_SSID} のときだけ「DB書込」が出ます"
     echo "     （他のSSIDでは未登録→drop されDBには行きません）"
     echo "   終了: Ctrl-C"
     echo "===================================================================="

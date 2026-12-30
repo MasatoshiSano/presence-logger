@@ -14,7 +14,7 @@ from scripts.tests.shellhelp import REPO_ROOT, run_bash
 def test_connect_does_not_touch_detector_in_hub_mode(fake_bin):
     fake_bin("docker", 'printf "docker %s\\n" "$*" >> "$FAKE_LOG"')
     run_bash(
-        'source desktop/presence-tools/connect-hime-h-reap.sh; '
+        'source desktop/presence-tools/connect-factory-wifi.sh; '
         'HUB_MODE=1 detector_start',
         env=dict(os.environ), check=False,
     )
@@ -24,7 +24,7 @@ def test_connect_does_not_touch_detector_in_hub_mode(fake_bin):
 def test_connect_starts_detector_when_camera_present(fake_bin):
     fake_bin("docker", 'printf "docker %s\\n" "$*" >> "$FAKE_LOG"')
     run_bash(
-        'source desktop/presence-tools/connect-hime-h-reap.sh; '
+        'source desktop/presence-tools/connect-factory-wifi.sh; '
         'HUB_MODE=0 detector_start',
         env=dict(os.environ), check=False,
     )
@@ -60,7 +60,7 @@ def test_recent_records_defaults_to_all_stations_in_hub_mode():
 def test_disconnect_does_not_touch_detector_in_hub_mode(fake_bin):
     fake_bin("docker", 'printf "docker %s\\n" "$*" >> "$FAKE_LOG"')
     run_bash(
-        'source desktop/presence-tools/disconnect-hime-h-reap.sh; '
+        'source desktop/presence-tools/disconnect-factory-wifi.sh; '
         'HUB_MODE=1 detector_stop',
         env=dict(os.environ), check=False,
     )
@@ -70,7 +70,7 @@ def test_disconnect_does_not_touch_detector_in_hub_mode(fake_bin):
 def test_disconnect_stops_detector_when_camera_present(fake_bin):
     fake_bin("docker", 'printf "docker %s\\n" "$*" >> "$FAKE_LOG"')
     run_bash(
-        'source desktop/presence-tools/disconnect-hime-h-reap.sh; '
+        'source desktop/presence-tools/disconnect-factory-wifi.sh; '
         'HUB_MODE=0 detector_stop',
         env=dict(os.environ), check=False,
     )
@@ -103,7 +103,7 @@ def test_connect_raises_this_hubs_own_ap(fake_bin):
     """
     fake_bin("nmcli", 'printf "nmcli %s\\n" "$*" >> "$FAKE_LOG"')
     r = run_bash(
-        'source desktop/presence-tools/connect-hime-h-reap.sh; '
+        'source desktop/presence-tools/connect-factory-wifi.sh; '
         'AP_SSID=raspberrypi5-2-hub hub_ap_up',
         env=dict(os.environ), check=False,
     )
@@ -117,6 +117,6 @@ def test_connect_ap_name_falls_back_for_hosts_without_site_env(fake_bin):
     fake_bin("nmcli", 'printf "nmcli %s\\n" "$*" >> "$FAKE_LOG"')
     env = dict(os.environ)
     env.pop("AP_SSID", None)
-    run_bash('source desktop/presence-tools/connect-hime-h-reap.sh; hub_ap_up',
+    run_bash('source desktop/presence-tools/connect-factory-wifi.sh; hub_ap_up',
              env=env, check=False)
     assert "connection up presence-hub-ap" in fake_bin.log.read_text(encoding="utf-8")

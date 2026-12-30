@@ -16,6 +16,7 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
+from fleet_ui import child_reset_remote
 from fleet_ui.hostname import validate_hostname
 from fleet_ui.provision import StepResult, add_to_inventory, register_host_key, wait_for_return
 from fleet_ui.send_target import align_send_target, ip_in_subnet, load_ap_gw_ip
@@ -134,6 +135,81 @@ def migrate_status(*, repo: Path | None = None, pubkey_path: Path | None = None)
         "pubkey": read_pubkey(pubkey_path),
         "ap_ssid": ssid,
         "has_psk": bool(psk),
+        "factory_ssid": hub_factory_ssid(repo),
+    }
+
+
+
+# --- 別の拠点か: 工場の Wi-Fi 名(FACTORY_SSID)で判定する -----------------------------------------
+
+OLD_PROFILES_PATH = "/etc/presence-logger/profiles.yaml"
+
+
+def hub_factory_ssid(repo: Path | None = None) -> str:
+    """このハブの工場 Wi-Fi 名(site.env の FACTORY_SSID)。読めなければ空。"""
+    return _env_file_value((repo or REPO_ROOT) / "site.env", "FACTORY_SSID")
+
+
+def profile_keys(text: str) -> list[str] | None:
+    """profiles.yaml の profiles: 直下のキー(= 工場 Wi-Fi 名)。読めなければ None。"""
+    try:
+        import yaml  # noqa: PLC0415 (無い環境でも他の機能は動かす)
+
+        data = yaml.safe_load(text or "")
+    except Exception:  # noqa: BLE001 (壊れた YAML は「判定できない」)
+        return None
+    prof = data.get("profiles") if isinstance(data, dict) else None
+    if not isinstance(prof, dict):
+        return None
+    return [str(k) for k in prof]
+
+
+def judge_site(old_keys: list[str] | None, hub_ssid: str) -> str:
+    """same / different / unknown。キーがちょうど 1 つで、比べられるときだけ断定する。"""
+    if not hub_ssid or not old_keys or len(old_keys) != 1:
+        return "unknown"
+    return "same" if old_keys[0] == hub_ssid else "different"
+
+
+def judge_old_site(
+    old_host: str,
+    *,
+    repo: Path | None = None,
+    runner: Callable[..., str] = run_cmd_long,
+) -> dict:
+    """旧親の profiles.yaml のキーと、このハブの FACTORY_SSID を比べる(読むだけ。何も変えない)。
+
+    読めない・キーが複数・比べられないときは unknown。呼び出し側が利用者に 1 問だけ聞く。"""
+    hub_ssid = hub_factory_ssid(repo)
+    err = validate_old_host(old_host)
+    if err:
+        return {
+            "ok": False, "verdict": "unknown", "message": err,
+            "hub_ssid": hub_ssid, "old_keys": [],
+        }
+    out = ssh_pi(
+        old_host,
+        f"cat {OLD_PROFILES_PATH} 2>/dev/null || sudo -n cat {OLD_PROFILES_PATH} 2>/dev/null",
+        runner=runner,
+    )
+    keys = profile_keys(out)
+    verdict = judge_site(keys, hub_ssid)
+    if not hub_ssid:
+        why = "このハブの工場 Wi-Fi 名(site.env の FACTORY_SSID)が読めません"
+    elif keys is None:
+        why = "旧親の設定を読めませんでした"
+    elif len(keys) != 1:
+        why = f"旧親の設定に工場 Wi-Fi 名が {len(keys)} つあり、どれか決められません"
+    elif verdict == "same":
+        why = "旧親もこのハブと同じ工場 Wi-Fi の拠点です"
+    else:
+        why = "旧親は、このハブと別の工場 Wi-Fi の拠点です"
+    return {
+        "ok": True,
+        "verdict": verdict,
+        "message": why,
+        "hub_ssid": hub_ssid,
+        "old_keys": keys or [],
     }
 
 
@@ -325,6 +401,57 @@ sudo systemd-run --unit=presence-hub-join-switch --collect bash "$sw"
 """.strip()
 
 
+def _entry_error(entry: str) -> str | None:
+    if not entry or any(c in entry for c in ";|&$()`<>\"'\\ \t"):
+        return "子の名前が不正です"
+    return None
+
+
+def _old_parent_send(old_host: str, entry: str, runner: Callable[..., str]):
+    """子のリセット用の send(旧親経由の入れ子 SSH)。1 回の呼び出し = 1 回の SSH。"""
+
+    def send(remote: str, input_text: str | None = None) -> str:
+        return ssh_pi(old_host, _nested_ssh(entry, remote), runner=runner, input_text=input_text)
+
+    return send
+
+
+def _direct_send(host: str, runner: Callable[..., str]):
+    """このハブから子へ直接の send。"""
+
+    def send(remote: str, input_text: str | None = None) -> str:
+        return ssh_pi(host, remote, runner=runner, input_text=input_text)
+
+    return send
+
+
+def reset_plan(
+    old_host: str,
+    entry: str,
+    *,
+    runner: Callable[..., str] = run_cmd_long,
+) -> StepResult:
+    """旧親経由で子の未送信の記録を数える。何も変えない(plan だけ)。"""
+    err = validate_old_host(old_host)
+    if err:
+        return StepResult(ok=False, message=err)
+    entry = (entry or "").strip()
+    err = _entry_error(entry)
+    if err:
+        return StepResult(ok=False, message=err)
+    step = child_reset_remote.run_plan(_old_parent_send(old_host, entry, runner))
+    if not step.ok:
+        return StepResult(ok=False, message=step.message, output=step.output)
+    counts = child_reset_remote.counts_from(step.parsed)
+    return StepResult(ok=True, message=child_reset_remote.summarize(counts), output=step.output)
+
+
+def reset_plan_payload(old_host: str, entry: str, **kwargs) -> dict:
+    """ウィザード表示用。件数が測れなければ total は None(件数は確認できません)。"""
+    r = reset_plan(old_host, entry, **kwargs)
+    return child_reset_remote.plan_payload(r.ok, r.message, r.output)
+
+
 def take_child(
     old_host: str,
     entry: str,
@@ -336,15 +463,22 @@ def take_child(
     known_hosts: Path | None = None,
     inventory_path: Path | None = None,
     remote_inventory: str = DEFAULT_REMOTE_INVENTORY,
+    unsent: str = "discard",
 ) -> StepResult:
-    """1台を旧親からこのハブへ移す。局番号・ホスト名は触らない。"""
+    """1台を旧親からこのハブへ移す。局番号・ホスト名は触らない。
+
+    unsent: "discard"(既定。別の拠点の未送信の記録を消す)か "keep"(同じ拠点なので引き継ぐ)。
+    どちらでもない値は、消さずに進める事故を避けるため受け付けない。"""
     repo = repo or REPO_ROOT
+    if unsent not in ("discard", "keep"):
+        return StepResult(ok=False, message="未送信の記録の扱いが不正です(discard か keep)")
     err = validate_old_host(old_host)
     if err:
         return StepResult(ok=False, message=err)
     entry = (entry or "").strip()
-    if not entry or any(c in entry for c in ";|&$()`<>\"'\\ \t"):
-        return StepResult(ok=False, message="子の名前が不正です")
+    err = _entry_error(entry)
+    if err:
+        return StepResult(ok=False, message=err)
 
     inv_file = inventory_path or (repo / "fleet" / "children.conf")
     existing = ""
@@ -404,7 +538,11 @@ def take_child(
     key_inner = (
         "umask 077; mkdir -p ~/.ssh; touch ~/.ssh/authorized_keys; "
         f"grep -qxF {shlex.quote(pubkey)} ~/.ssh/authorized_keys || "
-        f"printf '%s\\n' {shlex.quote(pubkey)} >> ~/.ssh/authorized_keys; "
+        # 末尾が改行でないファイルへ足すと前の鍵の行に連結される。先に改行を保証する。
+        "{ if [ -s ~/.ssh/authorized_keys ] && "
+        '[ "$(tail -c1 ~/.ssh/authorized_keys | wc -l)" -eq 0 ]; then '
+        "printf '\\n' >> ~/.ssh/authorized_keys; fi; "
+        f"printf '%s\\n' {shlex.quote(pubkey)} >> ~/.ssh/authorized_keys; }}; "
         f"grep -qxF {shlex.quote(pubkey)} ~/.ssh/authorized_keys && echo {KEY_OK}"
     )
     key_out = ssh_pi(old_host, _nested_ssh(entry, key_inner), runner=runner)
@@ -418,6 +556,18 @@ def take_child(
             output=key_out,
         )
 
+    # 別の拠点の未送信の記録が新しい親へ流れないよう、Wi-Fi を切り替える前に子を空にする
+    # (送信停止 → 消去 → 別の SSH で空を読み戻す)。空を確認できなければここで止まり、
+    # Wi-Fi は切り替えない。成功したらサービスは止めたまま(再開は移ったあと)。
+    # 同じ拠点(keep)のときは何も止めず、何も消さない。
+    old_send = _old_parent_send(old_host, entry, runner)
+    reset = None
+    if unsent == "discard":
+        reset = child_reset_remote.run_reset(old_send, safe_note="Wi-Fi は切り替えていません")
+        if not reset.ok:
+            return StepResult(ok=False, message=f"{entry}: {reset.message}", output=reset.output)
+    reset_msg = reset.message if reset else "未送信の記録も引き継ぎました"
+
     wifi_out = ssh_pi(
         old_host,
         _nested_ssh(entry, WIFI_INSTALL),
@@ -428,33 +578,56 @@ def take_child(
     # 成功の判定は、このハブの AP に同じ MAC が現れること。
     waited = wait_fn(mac)
     if not waited.ok:
+        # 切替に失敗していれば子はまだ旧親の側に居る。撮影と送信を戻す(ベストエフォート)。
+        gone = "未送信の記録は消去済みです。" if reset else "未送信の記録は消していません。"
+        if reset:
+            back = child_reset_remote.start_services(old_send)
+            resumed = (
+                "撮影と送信は再開しました。" if back.ok
+                else "子の電源を入れ直せば撮影は再開します。"
+            )
+        else:
+            resumed = "撮影と送信は止めていません。"
         return StepResult(
             ok=False,
             message=(
                 f"{entry} がこのハブの AP ({ssid}) に現れません。"
                 " 無線切替の返事が途中で切れるのは正常です。"
                 " パスワードが違うか、電波の外の可能性があります。"
-                " このハブの AP に居るなら、ウィザードで 1 → 3 を選んでください。"
+                " このハブの AP に居るなら、ウィザードで 1 → 2 を選んでください。"
+                f"{gone} {resumed}"
                 f" {waited.message}"
             ),
             output=(wifi_out or "") + (waited.output or ""),
         )
 
     inv_name = inventory_name(entry)
-    kh = register_host_key(inv_name, runner=runner, known_hosts=known_hosts)
     ip = (waited.output or "").strip()
+    # 移ったあとの子へはこのハブから直接届く。以降の失敗でも撮影を止めたままにしない。
+    host = ip if _IPV4_RE.match(ip) else inv_name
+
+    def fail_resuming(res: StepResult) -> StepResult:
+        if not reset:  # 引き継ぎのとき、撮影と送信は止めていない
+            return StepResult(ok=False, message=res.message, output=res.output)
+        back = child_reset_remote.start_services(_direct_send(host, runner))
+        tail = "" if back.ok else (
+            " 撮影と送信が止まっています。子の電源を入れ直してください。"
+        )
+        return StepResult(ok=False, message=res.message + tail, output=res.output)
+
+    kh = register_host_key(inv_name, runner=runner, known_hosts=known_hosts)
     if not (kh.output or "").strip() and _IPV4_RE.match(ip):
         kh = register_host_key(ip, runner=runner, known_hosts=known_hosts)
     if not kh.ok:
-        return kh
+        return fail_resuming(kh)
     added = add_to_inventory(inv_name, path=inv_file)
     if not added.ok:
-        return added
+        return fail_resuming(added)
 
     # 子はもうこのハブの AP にいる。旧親経由ではなく、このハブから直接 SSH して
     # 記録の送り先(JSON の host と MQTT_HOST)を付け替え先の値へ揃える(設計 §2.4)。
     if _IPV4_RE.match(ip) and not ip_in_subnet(ip, gw, 24):
-        return StepResult(
+        return fail_resuming(StepResult(
             ok=False,
             message=(
                 f"{entry} の IP {ip} がこのハブの AP の範囲({gw}/24)にありません。"
@@ -462,10 +635,10 @@ def take_child(
                 " bash scripts/bootstrap-hub.sh 50 をやり直してください"
             ),
             output=waited.output,
-        )
+        ))
     aligned = align_send_target(ip if _IPV4_RE.match(ip) else inv_name, gw, runner=runner)
     if not aligned.ok:
-        return StepResult(
+        return fail_resuming(StepResult(
             ok=False,
             message=(
                 f"{entry} はこのハブへ移りましたが、記録の送り先を {gw} に揃えられませんでした。"
@@ -474,27 +647,38 @@ def take_child(
                 f" {aligned.message}"
             ),
             output=aligned.output,
-        )
+        ))
 
+    note = ""
     remote_text, status = _read_remote_inventory(
         old_host, remote_inventory, runner=runner
     )
     if status != "ok" or remote_text is None:
+        note = " 旧親の名簿は更新できませんでした。旧親で手動削除してください。"
+    else:
+        stripped = strip_inventory_entry(remote_text, entry)
+        write_remote = f"printf %s {shlex.quote(stripped)} > {remote_inventory}"
+        ssh_pi(old_host, write_remote, runner=runner)
+
+    # 送り先を揃えたあとに、止めていた撮影と送信を再開する(揃える前に動かすと旧い送り先へ送る)。
+    back = (
+        child_reset_remote.start_services(_direct_send(host, runner))
+        if reset else child_reset_remote.Step(True)
+    )
+    if not back.ok:
         return StepResult(
-            ok=True,
+            ok=False,
             message=(
-                f"{entry} をこのハブへ移しました（ホスト名と局番号はそのまま）。"
-                "旧親の名簿は更新できませんでした。旧親で手動削除してください。"
-            ),
+                f"{entry} をこのハブへ移しましたが、撮影と送信が止まっています"
+                f"({back.message})。子の電源を入れ直してください。{reset_msg}。{note}"
+            ).rstrip(),
             output=waited.output,
         )
-    stripped = strip_inventory_entry(remote_text, entry)
-    write_remote = f"printf %s {shlex.quote(stripped)} > {remote_inventory}"
-    ssh_pi(old_host, write_remote, runner=runner)
-
     return StepResult(
         ok=True,
-        message=f"{entry} をこのハブへ移しました（ホスト名と局番号はそのまま）",
+        message=(
+            f"{entry} をこのハブへ移しました（ホスト名と局番号はそのまま）。{reset_msg}。{note}"
+        ).rstrip(),
         output=waited.output,
     )
 

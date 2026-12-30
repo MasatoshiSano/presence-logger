@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import signal
+import sqlite3
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -11,6 +12,7 @@ from pathlib import Path
 from services.bridge.src import config as cfg_mod
 from services.bridge.src import disk_reclaim
 from services.bridge.src.circuit_breaker import CircuitBreaker
+from services.bridge.src.clock_authority import ClockAuthority
 from services.bridge.src.inbox import InboxEvent, InboxRepository
 from services.bridge.src.liveness import LivenessTracker, device_id_from_topic
 from services.bridge.src.logging_setup import setup_logging
@@ -22,11 +24,14 @@ from services.bridge.src.oracle_client import (
     init_oracle_client_for_profiles,
     open_and_merge,
 )
-from services.bridge.src.oracle_jdbc_client import execute_merge_via_jdbc
+from services.bridge.src.oracle_jdbc_client import (
+    execute_merge_batch_via_jdbc,
+    execute_merge_via_jdbc,
+)
 from services.bridge.src.profile_resolver import ProfileResolver
-from services.bridge.src.record import parse_record_payload
+from services.bridge.src.record import parse_record_payload, requested_table
 from services.bridge.src.record_inbox import RecordInboxEvent, RecordInboxRepository
-from services.bridge.src.record_sender import RecordSender, RecordSenderDeps
+from services.bridge.src.record_sender import RecordSender, RecordSenderDeps, notification_topic
 from services.bridge.src.retry import BackoffPolicy
 from services.bridge.src.sender import Sender, SenderDeps
 from services.bridge.src.time_watcher import TimeWatcher
@@ -37,17 +42,6 @@ DEFAULT_BRIDGE_YAML = "/etc/presence-logger/bridge.yaml"
 DEFAULT_DEVICE_YAML = "/etc/presence-logger/device.yaml"
 DEFAULT_PROFILES_YAML = "/etc/presence-logger/profiles.yaml"
 DEFAULT_UPCMPFLG_OVERRIDE = cfg_mod.UPCMPFLG_OVERRIDE_FILE
-# ORA-00001 (duplicate key) rows are never re-sent. Used when bridge.yaml has no
-# circuit_breaker.unretryable_ora_codes (hubs built before the key existed).
-DEFAULT_UNRETRYABLE_ORA_CODES = frozenset({1})
-
-
-def unretryable_ora_codes_from(bridge_cfg: dict) -> frozenset[int]:
-    """Absent key -> {1}; an explicit list (even []) is honoured as written."""
-    codes = bridge_cfg.get("circuit_breaker", {}).get("unretryable_ora_codes")
-    if codes is None:
-        return DEFAULT_UNRETRYABLE_ORA_CODES
-    return frozenset(codes)
 
 
 class _OracleAdapter:
@@ -107,6 +101,25 @@ class _OracleAdapter:
             upcmpflg=upcmpflg,
         )
 
+    def supports_batch(self, profile: dict) -> bool:
+        return profile["oracle"].get("client_mode") == "jdbc"
+
+    def execute_batch_for_profile(self, *, profile: dict, records: list):
+        oracle = profile["oracle"]
+        override = None
+        if self._upcmpflg_override_path is not None:
+            override = cfg_mod.read_upcmpflg_override(self._upcmpflg_override_path)
+        flag = override if override is not None else oracle.get("upcmpflg")
+        rows = [{k: getattr(rec, k) for k in ("event_id", "mk_date", "sta_no1",
+                                            "sta_no2", "sta_no3", "t1_status", "device_id")}
+                for rec in records]
+        return execute_merge_batch_via_jdbc(
+            oracle, proxy_url=self._jdbc_proxy_url, table_name=oracle["table_name"],
+            rows=rows, upcmpflg=int(flag) if flag is not None else None,
+            connect_timeout_ms=self._jdbc_connect_timeout_ms,
+            read_timeout_ms=self._jdbc_read_timeout_ms,
+        )
+
 
 def main() -> int:    # pragma: no cover
     bridge_cfg = cfg_mod.load_bridge_config(
@@ -152,6 +165,7 @@ def main() -> int:    # pragma: no cover
         # In a dual-WiFi setup several SSIDs are active at once; report the one
         # we have a profile for (factory net) so events are not dropped.
         preferred_ssids=set(profiles_cfg["profiles"]),
+        strict=True,
     )
     time_watcher = TimeWatcher(command=bridge_cfg["time_watcher"]["sync_command"])
     oracle_adapter = _OracleAdapter(
@@ -203,10 +217,8 @@ def main() -> int:    # pragma: no cover
             next_retry_at_iso=None,
             last_error=None,
         )
-        inbox.insert_received(event)
+        sender.receive(event)
         _log.info("received", extra={"event": "received", "event_id": payload.event_id})
-
-    mqtt.subscribe_event(bridge_cfg["mqtt"]["topic_event"], _on_event)
 
     # --- child-device liveness (status + heartbeat) ---
     liv_cfg = bridge_cfg.get("liveness", {})
@@ -252,18 +264,27 @@ def main() -> int:    # pragma: no cover
         liveness.record_heartbeat(dev, data, now=time.monotonic())
         mqtt_file.write("heartbeat", dev, text)
 
-    mqtt.subscribe_text(status_prefix + "#", _on_status)
-    mqtt.subscribe_text(hb_prefix + "#", _on_heartbeat)
-
     # --- child-Pi records (presence/record): fully-formed Oracle rows ---
     record_topic = record_cfg.get("topic", "presence/record")
     record_ack_topic = record_cfg.get("topic_ack", "presence/record/ack")
     record_nack_topic = record_cfg.get("topic_nack", "presence/record/nack")
+    clock_authority = ClockAuthority(Path(record_inbox.path + ".clock-key"),
+                                     synchronized=lambda: time_watcher.is_verified)
+
+    mqtt.set_signer(clock_authority.sign_message)
+
+    def _on_clock(topic: str, payload: bytes) -> None:
+        result = clock_authority.handle(topic, payload)
+        if result is not None:
+            mqtt.publish_json(*result)
+
 
     def _on_record(topic: str, payload: bytes) -> None:
         raw_text = payload.decode("utf-8", errors="replace")
         try:
             rec = parse_record_payload(payload)
+            if (requested_table(payload) is not None) != (topic == record_topic + "/table"):
+                raise ValueError("table-specific record must use table topic")
         except ValueError as e:
             mqtt_file.write("record", "", raw_text)
             _log.warning(
@@ -273,8 +294,32 @@ def main() -> int:    # pragma: no cover
                     "error": {"type": type(e).__name__, "message": str(e)},
                 },
             )
+            # A malformed message cannot safely establish the identity of a pending
+            # event. Leave the child unacknowledged; do not terminalize its valid copy.
             return
-        record_sender.receive(RecordInboxEvent(
+        if not clock_authority.synchronized():
+            _log.warning("parent_clock_not_ready", extra={"event": "parent_clock_not_ready"})
+            return
+        try:
+            stored = record_inbox.get(rec.event_id)
+        except sqlite3.Error as exc:
+            _log.error("record_storage_unavailable", extra={"event": "record_storage_unavailable",
+                                                             "error": type(exc).__name__})
+            return  # Child remains pending because no ACK was issued.
+        # A previously committed row can be re-ACKed without any new Oracle write.
+        already_saved = stored is not None and stored.status == "sent"
+        if not already_saved and not clock_authority.accepts(
+            raw_text, device_id=rec.device_id, mk_date=rec.mk_date
+        ):
+            _log.warning("time_sync_required", extra={"event": "time_sync_required",
+                                                       "event_id": rec.event_id})
+            nack_topic = notification_topic(record_nack_topic, raw_text, rec.device_id)
+            if nack_topic:
+                mqtt.publish_nack(nack_topic, event_id=rec.event_id,
+                                  reason="time_sync_required",
+                                  failed_at_iso=datetime.now(UTC).isoformat())
+            return
+        incoming = RecordInboxEvent(
             event_id=rec.event_id,
             mk_date=rec.mk_date,
             sta_no1=rec.sta_no1,
@@ -290,15 +335,19 @@ def main() -> int:    # pragma: no cover
             retry_count=0,
             next_retry_at_iso=None,
             last_error=None,
-        ))
+        )
+        try:
+            record_sender.receive(incoming)
+        except sqlite3.Error as exc:
+            _log.error("record_storage_unavailable", extra={"event": "record_storage_unavailable",
+                                                             "error": type(exc).__name__})
+            return
         _log.info(
             "record_received",
             extra={"event": "record_received", "event_id": rec.event_id,
                    "device_id": rec.device_id},
         )
         mqtt_file.write("record", rec.device_id or "", raw_text)
-
-    mqtt.subscribe_text(record_topic, _on_record)
 
     sender = Sender(deps=SenderDeps(
         inbox=inbox,
@@ -331,8 +380,21 @@ def main() -> int:    # pragma: no cover
             multiplier=bridge_cfg["retry"]["multiplier"],
             cap=bridge_cfg["retry"]["max_delay_seconds"],
         ),
-        unretryable_ora_codes=unretryable_ora_codes_from(bridge_cfg),
+        clock_authority=clock_authority,
+        pin_destinations=True,
+        unretryable_ora_codes=frozenset(
+            bridge_cfg["circuit_breaker"].get("unretryable_ora_codes", [])
+        ),
     ))
+
+    # Network callbacks must not run before both durable senders exist.
+    mqtt.subscribe_text("presence/time/request", _on_clock)
+    mqtt.subscribe_text("presence/time/confirm", _on_clock)
+    mqtt.subscribe_event(bridge_cfg["mqtt"]["topic_event"], _on_event)
+    mqtt.subscribe_text(status_prefix + "#", _on_status)
+    mqtt.subscribe_text(hb_prefix + "#", _on_heartbeat)
+    mqtt.subscribe_text(record_topic, _on_record)
+    mqtt.subscribe_text(record_topic + "/table", _on_record)
 
     running = True
 
@@ -369,17 +431,23 @@ def main() -> int:    # pragma: no cover
             log_dir = "/var/log/presence-logger"
             free = disk_reclaim.free_bytes(log_dir)
             keep_sent = disk_reclaim.keep_sent_for_free(free)
-            dropped_ids = record_inbox.delete_sent(keep_newest=keep_sent)
-            dropped_ids.extend(inbox.delete_sent(keep_newest=keep_sent))
+            # Receipts must survive late ACK loss and same-second event collisions.
+            # Explicit operator reset is the only automatic-history boundary.
+            dropped_ids = []
             mqtt_dropped = mqtt_file.drop_records(set(dropped_ids)) if dropped_ids else 0
             rotated: list[str] = []
             if free is not None and free < disk_reclaim.WARN_FREE_BYTES:
                 rotated = disk_reclaim.unlink_rotated_logs(log_dir)
             max_rows = int(bridge_cfg["buffer"]["max_rows"])
-            inbox_evicted = inbox.ring_evict(max_rows=max_rows)
-            rec_evicted = record_inbox.ring_evict(
-                max_rows=int(record_cfg.get("max_rows", max_rows))
-            )
+            inbox_evicted = 0
+            record_max_rows = int(record_cfg.get("max_rows", max_rows))
+            rec_evicted = 0
+            if inbox.count() > max_rows or record_inbox.count() > record_max_rows:
+                _log.warning(
+                    "inbox_capacity_exceeded",
+                    extra={"event": "inbox_capacity_exceeded", "inbox_count": inbox.count(),
+                           "record_inbox_count": record_inbox.count()},
+                )
             _log.info(
                 "periodic",
                 extra={

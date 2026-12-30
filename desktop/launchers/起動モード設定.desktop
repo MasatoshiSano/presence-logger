@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=起動モード設定
+Comment=次回電源投入時の工場WiFi自動接続または手動接続を選択
+Exec=lxterminal -t "起動モード設定" -e sudo bash __TOOLS_DIR__/factory-auto-mode.sh choose
+Icon=preferences-system
+Terminal=false
+Categories=Settings;

@@ -106,3 +106,12 @@ def test_ring_evict_falls_back_to_pending_when_only_pending_left(tmp_path: Path)
         repo.insert_pending(_make_event(f"e{i}", created_at=now + timedelta(seconds=i)))
     deleted = repo.ring_evict(max_rows=2)
     assert deleted == 1  # only the oldest pending dropped
+
+
+def test_late_publish_completion_preserves_ack(tmp_path: Path):
+    repo = BufferRepository(tmp_path / "race.db")
+    repo.init()
+    repo.insert_pending(_make_event("race", created_at=datetime.now(UTC)))
+    repo.mark_acked("race")
+    repo.mark_sent("race")
+    assert repo.get("race").status == "acked"

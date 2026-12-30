@@ -1,0 +1,30 @@
+# Presence Logger 移設・増設パッケージ
+
+本体は Raspberry Pi OS 64bit (ARM64) 用です。親機は MQTT ブローカー、SQLite 永続キュー・時刻同期・子機別通知を行う bridge、Oracle JDBC の3コンテナで動作します。子機の管理と配布は親機のデスクトップから利用できます。
+
+## Raspberry Pi OSだけの新機体へオフライン導入
+
+対象は Raspberry Pi OS Desktop 64bit (Trixie / Debian 13) です。英語のままでも日本語設定済みでも構いません。OSの言語設定は変更せず、デスクトップの実際の保存先を使用します。現在の親子管理は `pi` アカウント（`/home/pi`）を使用するため、別のアカウントで既存アプリを使っている場合は、既存アカウントを変更せずに `pi` を別途用意してください。
+
+1. USB またはコピー先でターミナルを開き、`bash SETUP-OFFLINE.sh` を実行します。Docker、Compose、Python関連の必要ソフトを同梱部品から導入して、アプリとDockerイメージを新規配置します。インターネットへの接続は不要です。
+
+2. `~/projects/presence-logger/site.env` と `~/projects/presence-logger/.kit/secrets.env` に、2台目専用の名前・工場IP・AP名・STA番号、工場Wi-FiとOracleの接続情報を入力します。通常の固定テーブルは `ORACLE_TABLE`、子機が追加で指定できるテーブルは `ORACLE_RECORD_TABLES`（カンマ区切り）です。
+
+3. `sudo bash ~/projects/presence-logger/scripts/portable-setup.sh` でサービスとデスクトップのアイコンを配置します。子機AP用ドングルが接続・認識されている場合は `--setup-ap` を付けます。対応するドングルのドライバーは別途必要な場合があります。
+
+4. 工場Wi-Fiに接続して実Oracleへの到達・書き込みと子機の時刻同期・ACKを確認します。
+
+既存アプリの削除、既存パッケージの入れ替え、既存配置の上書きは行わず、競合が見つかれば停止します。`prepare-os --check-only` でインストールせずに依存関係を確認できます。2台目が先にDocker等を用意している場合は、`python3 install.py install . --destination ~/projects/presence-logger --role hub` から始められます。OS版・アーキテクチャが異なる機体には対応した別の部品一式が必要です。
+
+## モジュールの通信
+
+- 子機・カメラは MQTT を経由して送信します。子機は標準テーブル用の `presence/record`、明示テーブル用の `presence/record/table`、署名付き時刻同期、子機別ACK/NAKを使用します。明示テーブルを旧版親機へ誤配送しないため通信トピックを分けています。
+- USBカメラ用 detector は既存の `presence/event` と `presence/event/ack` 契約を使用する独立した追加サービスです。工場WiFi接続後に開始します。モデル・対応する arm64 detector イメージが別途必要です。
+- bridge からOracle JDBCへの内部通信は HTTP `/merge_batch` および `/merge`。Oracleの既存テーブルを変更しません。
+- 本パッケージのモジュール構成は `modules.json`、利用可能なイメージと役割は `manifest.json` で確認できます。カメライメージが入っていないパッケージでは hub-camera を選択できません。
+
+配置済みの機体からパッケージを再作成するには `python3 scripts/portable-package.py pack --include-os-deps --output <新しいフォルダ>` を使用します。パッケージには固定のソース一覧と検証済みイメージのみを収録し、稼働設定、秘密、署名鍵、子機台帳、データベース、記録や写真は含めません。
+
+## 子機を別の親機へ移す
+
+デスクトップの「子機を別の親機へ移す」で子機と移動先の管理用ホスト名またはIPを指定します。両親機にこの版を導入し、管理網で互いにSSH接続できる状態（ホスト鍵確認済み）にしておきます。移管前の記録は旧親機のSQLite受領を照合し、元の送信先・記録IDを保ちます。時刻未同期等の記録は子機の移管履歴下に保管します。新親機との署名付き時刻同期に成功してから移管を確定し、旧親機の子機一覧を更新します。移管の状態が不明な場合は同じ子機・移動先で再確認します。

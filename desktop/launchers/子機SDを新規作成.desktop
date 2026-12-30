@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=子機SDを新規作成
+Comment=マスターから新規子機のSDを作成し名前・DHCP・親機を設定
+Exec=lxterminal -t "子機SDを新規作成" -e sudo bash __REPO_DIR__/scripts/clone-child-sd.sh
+Icon=media-flash
+Terminal=false
+Categories=Settings;

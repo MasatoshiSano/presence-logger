@@ -1,8 +1,6 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-import pytest
-
 from services.bridge.src.circuit_breaker import CircuitBreaker
 from services.bridge.src.profile_resolver import ProfileResolver
 from services.bridge.src.record_inbox import RecordInboxEvent, RecordInboxRepository
@@ -250,36 +248,133 @@ def test_failed_duplicate_content_mismatch_does_not_renack(tmp_path):
     assert mqtt.nacks == []
 
 
-# --- sidecar success body: `error_message=` is EMPTY, not absent ----------
-def _jdbc_result(body):
-    from unittest.mock import patch
+def test_ack_and_nack_timestamp_is_after_oracle_result(tmp_path):
+    class TimestampOracle(_FakeOracle):
+        def execute_merge_for_profile(self, **kw):
+            result = super().execute_merge_for_profile(**kw)
+            self.finished = datetime.now(UTC)
+            return result
 
-    from services.bridge.src.oracle_jdbc_client import execute_merge_via_jdbc
-    from services.bridge.tests.test_oracle_jdbc_client import _FakeResponse
+    for label, result in (("ok", _Result(ora_code=None)),
+                          ("fail", _Result(ora_code=1, error_message="permanent"))):
+        path = tmp_path / label
+        path.mkdir()
+        oracle = TimestampOracle(result)
+        mqtt = _FakeMqtt()
+        deps = _deps(path, ssid="HIME-H-REAP", oracle=oracle, mqtt=mqtt,
+                     unretryable_ora_codes={1})
+        RecordSender(deps=deps).run_once(now=NOW)
+        row = deps.record_inbox.get("r1")
+        if label == "ok":
+            completed = datetime.fromisoformat(row.sent_at_iso)
+            timestamp = datetime.fromisoformat(mqtt.acks[0]["committed_at_iso"])
+            assert timestamp == completed.replace(microsecond=completed.microsecond // 1000 * 1000)
+        else:
+            completed = datetime.fromisoformat(row.failed_at_iso)
+            assert mqtt.nacks[0]["failed_at_iso"] == row.failed_at_iso
+        assert completed >= oracle.finished
 
-    with patch("services.bridge.src.oracle_jdbc_client.urllib.request.urlopen",
-               return_value=_FakeResponse(body)):
-        return execute_merge_via_jdbc(
-            {"host": "h", "port": 1521, "service_name": "s", "user": "u", "password": "p"},
-            proxy_url="http://oracle-jdbc:8086", table_name="T", mk_date="20260610173000",
-            sta_no1="1", sta_no2="2", sta_no3="3", t1_status=3,
-        )
 
+def test_unsynchronized_queued_row_is_failed_without_oracle_attempt(tmp_path):
+    from services.bridge.src.clock_authority import ClockAuthority
 
-@pytest.mark.parametrize("rows", [1, 0])  # 0 = MERGE matched an existing row
-def test_sidecar_success_body_marks_sent_and_acks(tmp_path, rows):
-    result = _jdbc_result(f"rows_affected={rows}\nora_code=\nerror_message=\n")
+    oracle = _FakeOracle(_Result(ora_code=None))
     mqtt = _FakeMqtt()
-    d = _deps(tmp_path, ssid="HIME-H-REAP", oracle=_FakeOracle(result), mqtt=mqtt)
-    RecordSender(deps=d).run_once(now=NOW)
-    assert list(d.record_inbox.iter_received_due(now_iso="2099-01-01")) == []
-    assert [a["event_id"] for a in mqtt.acks] == ["r1"]
+    deps = _deps(tmp_path, ssid="HIME-H-REAP", oracle=oracle, mqtt=mqtt)
+    deps.clock_authority = ClockAuthority(tmp_path / "clock-key")
+    RecordSender(deps=deps).run_once(now=NOW)
+    assert oracle.calls == []
+    assert mqtt.acks == []
+    assert mqtt.nacks[0]["reason"] == "time_sync_required"
+    assert deps.record_inbox.get("r1").status == "failed"
+
+
+class _BatchOracle:
+    def __init__(self, mode='ok'):
+        self.mode = mode
+        self.calls = []
+
+    def supports_batch(self, profile):
+        return True
+
+    def execute_batch_for_profile(self, *, profile, records):
+        from services.bridge.src.oracle_client import MergeResult
+        from services.bridge.src.oracle_jdbc_client import BatchMergeResult
+
+        self.calls.append([row.event_id for row in records])
+        if self.mode == 'unknown':
+            return BatchMergeResult(False, rollback_confirmed=True, phase='commit',
+                                    ora_code=12899, error_message='commit response lost')
+        if any(row.event_id == 'bad' for row in records):
+            return BatchMergeResult(False, rollback_confirmed=True, phase='execute',
+                                    ora_code=12899, error_message='invalid value')
+        return BatchMergeResult(True, tuple(MergeResult(1, None, '') for _ in records),
+                                phase='committed')
+
+
+def test_batch_rollback_splits_and_only_committed_rows_ack(tmp_path):
+    from dataclasses import replace
+
+    oracle = _BatchOracle()
+    mqtt = _FakeMqtt()
+    deps = _deps(tmp_path, ssid='HIME-H-REAP', oracle=oracle, mqtt=mqtt,
+                 unretryable_ora_codes={12899})
+    original = deps.record_inbox.get('r1')
+    deps.record_inbox.insert_received(replace(original, event_id='bad', sta_no1='bad'))
+    deps.record_inbox.insert_received(replace(original, event_id='r2', sta_no1='second'))
+    RecordSender(deps=deps).run_once(now=NOW)
+    assert {x['event_id'] for x in mqtt.acks} == {'r1','r2'}
+    assert {x['event_id'] for x in mqtt.nacks} == {'bad'}
+    assert deps.record_inbox.get('bad').status == 'failed'
+    assert len(oracle.calls[0]) == 3
+
+
+def test_commit_unknown_does_not_split_or_nack(tmp_path):
+    from dataclasses import replace
+
+    oracle = _BatchOracle('unknown')
+    mqtt = _FakeMqtt()
+    deps = _deps(tmp_path, ssid='HIME-H-REAP', oracle=oracle, mqtt=mqtt,
+                 unretryable_ora_codes={12899})
+    deps.record_inbox.insert_received(replace(
+        deps.record_inbox.get('r1'), event_id='r2', sta_no1='other'))
+    RecordSender(deps=deps).run_once(now=NOW)
+    assert len(oracle.calls) == 1
+    assert mqtt.acks == []
     assert mqtt.nacks == []
+    assert deps.record_inbox.get('r1').status == 'received'
+    assert deps.record_inbox.get('r2').status == 'received'
 
 
-def test_whitespace_only_error_message_is_success(tmp_path):
+def test_destination_change_holds_pinned_row(tmp_path):
+    oracle = _BatchOracle()
+    deps = _deps(tmp_path, ssid='HIME-H-REAP', oracle=oracle, mqtt=_FakeMqtt())
+    deps.pin_destinations = True
+    sender = RecordSender(deps=deps)
+    old_destination = sender._target_key('HIME-H-REAP')
+    deps.record_inbox.pin_target('r1', old_destination)
+    deps.resolver.get('HIME-H-REAP')['oracle']['host'] = 'other-database'
+    try:
+        sender.run_once(now=NOW)
+        assert not oracle.calls
+        assert deps.record_inbox.get('r1').status == 'received'
+    finally:
+        deps.resolver.get('HIME-H-REAP')['oracle'].pop('host')
+
+
+def test_first_business_identity_owns_pending_and_committed_result(tmp_path):
+    from dataclasses import replace
+
+    oracle = _BatchOracle('unknown')
     mqtt = _FakeMqtt()
-    d = _deps(tmp_path, ssid="HIME-H-REAP", mqtt=mqtt,
-              oracle=_FakeOracle(_Result(ora_code=None, error_message="  ")))
-    RecordSender(deps=d).run_once(now=NOW)
-    assert [a["event_id"] for a in mqtt.acks] == ["r1"]
+    deps = _deps(tmp_path, ssid='HIME-H-REAP', oracle=oracle, mqtt=mqtt)
+    deps.pin_destinations = True
+    sender = RecordSender(deps=deps)
+    first = deps.record_inbox.get('r1')
+    deps.record_inbox.pin_target('r1', sender._target_key('HIME-H-REAP'))
+    sender.receive(replace(first, event_id='different-event'))
+    sender.run_once(now=NOW)
+    assert oracle.calls == [['r1']]
+    assert not mqtt.acks
+    assert deps.record_inbox.get('different-event').status == 'received'
+    assert deps.record_inbox.get('r1').status == 'received'

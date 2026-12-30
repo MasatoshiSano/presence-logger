@@ -12,20 +12,32 @@ class DetectorMqttClient:
     def __init__(self, *, client_id_prefix: str):
         self._client_id = f"{client_id_prefix}-{uuid.uuid4().hex[:8]}"
         self._client: paho.Client | None = None
+        self._ack_topics: set[str] = set()
+
+    def _on_connect(self, client, _userdata, _flags, rc) -> None:
+        if rc == 0:
+            for topic in tuple(self._ack_topics):
+                client.subscribe(topic, qos=2)
 
     def connect_and_loop(
-        self, *, host: str, port: int, keepalive: int = 60,
-        will_topic: str | None = None, will_payload: str | None = None,
+        self,
+        *,
+        host: str,
+        port: int,
+        keepalive: int = 60,
+        will_topic: str | None = None,
+        will_payload: str | None = None,
     ) -> None:
         client = paho.Client(client_id=self._client_id, protocol=paho.MQTTv311)
         client.reconnect_delay_set(min_delay=1, max_delay=60)
+        client.on_connect = self._on_connect
         # Last-Will: broker emits this (retained) if we drop ungracefully, so the
         # hub learns the device went offline without us being able to say so.
         if will_topic is not None:
             client.will_set(will_topic, payload=will_payload, qos=1, retain=True)
-        client.connect(host, port, keepalive=keepalive)
-        client.loop_start()
+        client.connect_async(host, port, keepalive=keepalive)
         self._client = client
+        client.loop_start()
 
     def publish_retained(self, topic: str, payload: str, *, qos: int = 1) -> None:
         """Publish a small retained string (used for online/offline status)."""
@@ -63,19 +75,22 @@ class DetectorMqttClient:
         def _on_message(_client, _userdata, msg) -> None:
             try:
                 data = json.loads(msg.payload.decode("utf-8"))
-            except Exception:
+            except (UnicodeDecodeError, json.JSONDecodeError):
                 _log.warning(
                     "ack_decode_failed",
                     extra={"event": "ack_decode_failed", "topic": msg.topic},
                 )
                 return
+            if msg.retain or not isinstance(data, dict):
+                return
             event_id = data.get("event_id")
             mk = data.get("mk_date_committed")
-            if event_id and mk:
+            if isinstance(event_id, str) and event_id and isinstance(mk, str) and mk:
                 callback(event_id, mk)
 
-        self._client.subscribe(topic, qos=2)
         self._client.message_callback_add(topic, _on_message)
+        self._ack_topics.add(topic)
+        self._client.subscribe(topic, qos=2)
 
     def disconnect(self) -> None:
         if self._client is not None:

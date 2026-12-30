@@ -54,8 +54,10 @@ def _split_first_unescaped_colon(line: str) -> list[str]:
 
 
 class NetworkWatcher:
-    def __init__(self, *, command: str, preferred_ssids: set[str] | None = None):
+    def __init__(self, *, command: str, preferred_ssids: set[str] | None = None,
+                 strict: bool = False):
         self._argv = shlex.split(command)
+        self._strict = strict
         # SSIDs we have a profile for. In a dual-WiFi setup several SSIDs are
         # active at once (factory net on the internal NIC, internet on the
         # dongle); we must report the factory one so events are not dropped as
@@ -80,6 +82,8 @@ class NetworkWatcher:
                     "error": {"type": type(e).__name__, "message": str(e)},
                 },
             )
+            if self._strict:
+                self.cached_ssid = None
             return self.cached_ssid
         if r.returncode != 0:
             _log.warning(
@@ -90,6 +94,8 @@ class NetworkWatcher:
                     "stderr": r.stderr.strip(),
                 },
             )
+            if self._strict:
+                self.cached_ssid = None
             return self.cached_ssid
         active = parse_active_ssids(r.stdout)
         ssid = self._select_ssid(active)

@@ -153,3 +153,22 @@ def test_publish_nack_serializes_payload_with_qos2():
             "schema_version": 1,
         }
         assert kwargs.get("qos") == 2
+
+
+@pytest.mark.parametrize("raw", [b"null", b"123", b"[]", b'"text"'])
+def test_event_json_non_object_rejected(raw):
+    with pytest.raises(ValueError, match="object"):
+        parse_event_payload(raw)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("event", "OPEN"), ("monotonic_ns", 2**64), ("monotonic_ns", -1),
+    ("event_id", []), ("device_id", {}), ("wall_clock_synced", "false"),
+    ("score", []), ("event_time", {}),
+])
+def test_event_invalid_field_rejected(field, value):
+    payload = {"event_id": "safe", "event": "ENTER", "monotonic_ns": 1,
+               "wall_clock_synced": True, "device_id": "mock", "schema_version": 1}
+    payload[field] = value
+    with pytest.raises(ValueError, match=f"{field}|invalid numeric"):
+        parse_event_payload(json.dumps(payload).encode())

@@ -217,3 +217,21 @@ def test_execute_merge_via_jdbc_garbled_body_yields_zero_rows_and_no_code():
         )
     assert result.rows_affected == 0
     assert result.ora_code is None
+
+
+def test_batch_invalid_result_cannot_be_success(monkeypatch):
+    from services.bridge.src.oracle_jdbc_client import execute_merge_batch_via_jdbc
+
+    class FakeResponse:
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def read(self):
+            return (b'committed=true\nphase=committed\nrollback_confirmed=false\n'
+                    b'ora_code=\nerror_message=\ncount=1\nevent_id_0=foreign\n'
+                    b'rows_affected_0=1\n')
+    monkeypatch.setattr('urllib.request.urlopen',lambda *args,**kwargs:FakeResponse())
+    profile={'host':'mock','port':1521,'service_name':'test','user':'test','password':'fictional'}
+    row={'event_id':'own','mk_date':'20261230190000','sta_no1':'','sta_no2':'2','sta_no3':'3','t1_status':3}
+    result=execute_merge_batch_via_jdbc(profile,proxy_url='http://127.0.0.1',table_name='TEST',rows=[row])
+    assert not result.committed
+    assert not result.results

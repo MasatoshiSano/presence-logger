@@ -36,7 +36,7 @@ services:
       LOG_LEVEL: INFO
       TZ: Asia/Tokyo
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/detector.healthy"]
+      test: ["CMD", "python", "-c", "import os,time; age=time.time()-os.stat('/tmp/detector.healthy').st_mtime; raise SystemExit(0 if 0 <= age <= 45 else 1)"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -90,7 +90,7 @@ services:
       LOG_LEVEL: INFO
       TZ: Asia/Tokyo
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/bridge.healthy"]
+      test: ["CMD", "python", "-c", "import os,time; age=time.time()-os.stat('/tmp/bridge.healthy').st_mtime; raise SystemExit(0 if 0 <= age <= 45 else 1)"]
       interval: 30s
       timeout: 5s
       retries: 3

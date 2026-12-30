@@ -72,3 +72,16 @@ def test_bad_mk_date_raises():
 def test_invalid_json_raises():
     with pytest.raises(ValueError, match="JSON"):
         parse_record_payload(b"{not json")
+
+
+@pytest.mark.parametrize("raw", [b"null", b"123", b"[]", b'"text"'])
+def test_json_non_object_rejected(raw):
+    with pytest.raises(ValueError, match="object"):
+        parse_record_payload(raw)
+
+
+def test_record_int64_limit():
+    data = _valid()
+    data["t1_status"] = 2**64
+    with pytest.raises(ValueError, match="range"):
+        parse_record_payload(_raw(data))

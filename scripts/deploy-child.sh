@@ -66,15 +66,20 @@ if [ "$DRY_RUN" -eq 1 ]; then
   exit 0
 fi
 
+HUB_PUBLIC_KEY="${HUB_PUBLIC_KEY:-/var/lib/presence-logger/presence-hub-public.key}"
+[ -r "$HUB_PUBLIC_KEY" ] || die "親機公開鍵が未生成です: $HUB_PUBLIC_KEY"
+python3 -c 'import base64, pathlib, sys; sys.exit(len(base64.b64decode(pathlib.Path(sys.argv[1]).read_text().strip(), validate=True)) != 32)' "$HUB_PUBLIC_KEY" || die "親機公開鍵の形式が不正です"
 require_child_reachable
+rc "python3 -c 'import cryptography'" || die "子機に python3-cryptography が必要です"
 
 # 1) 上書き対象 + systemd unit を退避
-child_backup "$TS" "${CHILD_CODE_FILES[@]}" "${CHILD_ALL_CONFIG_FILES[@]}"
+child_backup "$TS" "${CHILD_CODE_FILES[@]}" "${CHILD_ALL_CONFIG_FILES[@]}" presence-hub-public.key
 rc "for u in ${CHILD_UNITS[*]}; do sudo cp -a /etc/systemd/system/\$u.service ~/'$CHILD_BACKUP_DIR/$TS/' 2>/dev/null || true; done" || true
 
 # 2) 配布（--relative でリポジトリ側の相対構造のまま ~ に置く。--delete は使わない=既存を消さない）
 log "rsync -> $CHILD_SSH:~/"
 ( cd "$SRC_DIR" && rsync -a --info=stats0 "${files[@]}" "$CHILD_SSH:~/" ) || die "rsync 失敗"
+rsync -a "$HUB_PUBLIC_KEY" "$CHILD_SSH:~/presence-hub-public.key" || die "親機公開鍵の配布失敗"
 # systemd unit（内容が変わっていれば）を配置
 for u in "${CHILD_UNITS[@]}"; do
   if [ -f "$CHILD_SRC/systemd/$u.service" ]; then

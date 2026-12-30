@@ -31,22 +31,87 @@ child_sd_is_child_root() {
     return 0
 }
 
+# 行頭・行末の空白と CR を落とす(CRLF の鍵ファイルや、前後に空白のある行に耐える)。
+child_sd_trim_lines() {
+    tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
+# 書いたあとの読み戻し(検証は書いた側でなく読む側に聞く)。0=OK。
+#  (a) 追加した鍵が、独立した1行として存在する
+#  (b) 空行・コメント以外の全行を ssh-keygen -lf が鍵として読める(以前の鍵が壊れていない)
+child_sd_verify_pubkey() {
+    local dest="${1:?}" key="${2:?}" line n=0 found=0
+    command -v ssh-keygen >/dev/null 2>&1 || return 1
+    # bash の read -r は NUL を黙って捨て、NUL 付きの行も ssh-keygen -lf には有効に見える
+    # (2026-11-12 実機: 4行目の行頭に NUL が92個)。行ごとの検査の前に、バイト単位で全体を見る。
+    if [ "$(tr -cd '\0' < "$dest" | wc -c)" -ne 0 ]; then
+        echo "authorized_keys に NUL(0x00) が含まれています" >&2
+        return 1
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        line="$(printf '%s' "$line" | child_sd_trim_lines)"
+        case "$line" in '' | '#'*) continue ;; esac
+        case "$line" in
+            ssh-* | ecdsa-* | sk-ssh-* | sk-ecdsa-*) ;;
+            *) echo "authorized_keys の${n}行目が鍵の種類で始まっていません" >&2; return 1 ;;
+        esac
+        if ! ssh-keygen -lf /dev/stdin <<<"$line" >/dev/null 2>&1; then
+            echo "authorized_keys の${n}行目が鍵として読めません" >&2
+            return 1
+        fi
+        [ "$line" = "$key" ] && found=1
+    done < "$dest"
+    [ "$found" -eq 1 ]
+}
+
+# 既存の authorized_keys に NUL(0x00) があれば、控えを残して各行から NUL を除く。
+# 控えは元のバイト列のまま(鍵本体は変えない)。bash の read は NUL を捨てるので、tr で数える。
+child_sd_strip_nul() {
+    local dest="${1:?}" n bak
+    n="$(tr -cd '\0' < "$dest" | wc -c)" || return 1
+    [ "${n:-0}" -eq 0 ] && return 0
+    bak="$dest.bak-$(date +%Y%m%d%H%M%S)"
+    if ! cp -p "$dest" "$bak"; then
+        echo "authorized_keys の控えを作れなかったので、直さずに止めます" >&2
+        return 1
+    fi
+    echo "⚠ 既存の authorized_keys に壊れた文字(NUL)が ${n} 個ありました。取り除きます。" >&2
+    echo "  元のファイルは ${bak##*/} として同じ場所に残してあります。" >&2
+    if ! tr -d '\0' < "$bak" > "$dest"; then
+        echo "authorized_keys の書き直しに失敗しました" >&2
+        return 1
+    fi
+}
+
 child_sd_install_pubkey() {
-    local root="${1:?}" pub="${2:?}" dest owner_uid
+    local root="${1:?}" pub="${2:?}" dest owner_uid key
     [ -f "$pub" ] || { echo "公開鍵がありません: $pub" >&2; return 1; }
+    key="$(child_sd_trim_lines < "$pub" | grep -m1 -v '^$')"
+    [ -n "$key" ] || { echo "公開鍵ファイルが空です: $pub" >&2; return 1; }
     mkdir -p "$root/home/pi/.ssh"
     dest="$root/home/pi/.ssh/authorized_keys"
     touch "$dest"
-    if grep -qxF "$(tr -d '\r' < "$pub" | head -1)" "$dest" 2>/dev/null; then
+    child_sd_strip_nul "$dest" || return 1
+    if child_sd_trim_lines < "$dest" 2>/dev/null | grep -qxF -e "$key"; then
         echo "公開鍵は既に入っています"
     else
-        cat "$pub" >> "$dest"
-        echo "公開鍵を authorized_keys に足しました"
+        # 末尾が改行でない既存ファイルへそのまま足すと、新しい鍵が前の行に連結され、
+        # 新旧どちらの鍵も使えなくなる(2026-11-12 実機)。先に改行を保証する。
+        if [ -s "$dest" ] && [ "$(tail -c1 "$dest" | wc -l)" -eq 0 ]; then
+            printf '\n' >> "$dest"
+        fi
+        printf '%s\n' "$key" >> "$dest"
     fi
     chmod 700 "$root/home/pi/.ssh"
     chmod 600 "$dest"
     owner_uid="$(stat -c %u "$root/home/pi" 2>/dev/null || echo 1000)"
     chown "$owner_uid:$owner_uid" "$root/home/pi/.ssh" "$dest" 2>/dev/null || true
+    if ! child_sd_verify_pubkey "$dest" "$key"; then
+        echo "公開鍵の書き込みを確認できませんでした(authorized_keys を読み戻せません)" >&2
+        return 1
+    fi
+    echo "公開鍵を authorized_keys に足しました(読み戻して確認済み)"
 }
 
 # NetworkManager の keyfile(GLib key-file) は引用符を特別扱いしない。囲むと引用符ごと
@@ -274,11 +339,167 @@ PY
     fi
 }
 
+# --- 子に溜まった未送信の記録のリセット ----------------------------------------------------
+# 旧拠点(クローン元)の未送信の記録が、付け替え先のハブへ流れないよう、SD の上で空にする。
+# 本体は scripts/lib/child_reset.py(plan / apply / verify)。SD はオフラインなのでサービス停止は不要。
+# 成否は書いた側でなく読み手で判定する: apply とは別プロセスの verify が REMAINING=0 を返すこと。
+# 番兵(CHILD_RESET_*)が最終行に無ければ失敗。通常の deploy では呼ばない。
+# 設計: child-reset 計画 §3.2
+
+# child_reset.py を呼ぶ(テストで差し替えて「apply だけ何もしない版」を作れるよう 1 か所にする)
+child_sd_reset_run() {
+    python3 "$PREPARE_REPO_DIR/scripts/lib/child_reset.py" "$@"
+}
+
+# 選択肢の 4 区分(引き継ぐ/消える/変わる/変わらない)。定義は choice_effects.py の 1 か所。
+child_sd_effects() {
+    python3 "$PREPARE_REPO_DIR/scripts/lib/choice_effects.py" "$@"
+}
+
+# 最終行が番兵であること(出力は stdout へ、失敗の理由は stderr へ)
+_child_sd_reset_sentinel_ok() {
+    local out="${1:-}" want="${2:?}" last
+    last="$(printf '%s\n' "$out" | sed '/^[[:space:]]*$/d' | tail -n 1)"
+    [ "$last" = "$want" ]
+}
+
+# 何も変えずに件数を数える。出力(KEY=VALUE の行 + 番兵)を stdout へ。
+child_sd_reset_plan() {
+    local root="${1:?}" out rc
+    out="$(child_sd_reset_run plan --root "$root")"
+    rc=$?
+    if [ "$rc" -ne 0 ] || ! _child_sd_reset_sentinel_ok "$out" CHILD_RESET_PLAN_OK; then
+        printf '%s\n' "$out" | sed -n 's/^ERROR=/  理由: /p' >&2
+        echo "未送信の記録を数えられませんでした(SD は何も変更していません)" >&2
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+
+# 消す → sync → 別プロセスで読み戻す。空を確認できなければ非 0(Wi-Fi や鍵を書く前に止まる)。
+child_sd_reset_apply() {
+    local root="${1:?}" out rc
+    out="$(child_sd_reset_run apply --root "$root")"
+    rc=$?
+    if [ "$rc" -ne 0 ] || ! _child_sd_reset_sentinel_ok "$out" CHILD_RESET_APPLIED; then
+        printf '%s\n' "$out" | sed -n 's/^ERROR=/  理由: /p' >&2
+        echo "未送信の記録を消せませんでした。Wi-Fi 情報は書いていません" >&2
+        return 1
+    fi
+    sync
+    out="$(child_sd_reset_run verify --root "$root")"
+    rc=$?
+    if [ "$rc" -ne 0 ] || ! _child_sd_reset_sentinel_ok "$out" CHILD_RESET_VERIFIED \
+        || ! printf '%s\n' "$out" | grep -qx 'REMAINING=0'; then
+        printf '%s\n' "$out" | sed -n 's/^REMAINING=/  残り: /p;s/^ERROR=/  理由: /p' >&2
+        echo "消去後の読み戻しで空を確認できませんでした。Wi-Fi 情報は書いていません" >&2
+        return 1
+    fi
+    return 0
+}
+
+# 端末から答えを読めるか(テストで差し替える)
+child_sd_reset_is_tty() {
+    [ -t 0 ]
+}
+
+# 消す件数を見せて はい/いいえ を確認する。0 件なら問わずに 0。
+# 1 件以上: CHILD_SD_RESET_YES=1 か、端末からの y のときだけ 0。
+# 端末が無く YES も無いなら非 0(黙って消さない・黙って飛ばさない)。
+child_sd_reset_confirm() {
+    local root="${1:?}" plan total yn
+    plan="$(child_sd_reset_plan "$root")" || return 1
+    total="$(printf '%s\n' "$plan" | child_sd_effects total --counts -)"
+    echo
+    echo "この子SDに溜まっている、未送信の記録を確認しました。"
+    printf '%s\n' "$plan" | child_sd_effects show sd_other --counts -
+    if [ "$total" = "0" ]; then
+        echo "消すものはありません。"
+        return 0
+    fi
+    echo "  内容: $(printf '%s\n' "$plan" | child_sd_effects summary --counts -)"
+    printf '%s\n' "$plan" | child_sd_effects files --counts -
+    echo "  $(printf '%s\n' "$plan" | child_sd_effects discard-sentence --counts -)"
+    if [ "${CHILD_SD_RESET_YES:-}" = "1" ]; then
+        echo "CHILD_SD_RESET_YES=1 が指定されているので、確認なしで消します。"
+        return 0
+    fi
+    if ! child_sd_reset_is_tty; then
+        echo "端末から確認できないので止めます(SD は何も変更していません)。" >&2
+        echo "  消してよければ CHILD_SD_RESET_YES=1 を付けて、もう一度実行してください。" >&2
+        return 1
+    fi
+    read -r -p "これらの記録を消して、付け替えの準備を続けますか？ [y/N] " yn || return 1
+    if [[ "$yn" =~ ^[yY] ]]; then
+        return 0
+    fi
+    echo "やめました(SD は何も変更していません)。" >&2
+    return 1
+}
+
+# 同じ工場Wi-Fiの拠点の子(CHILD_SD_CARRY_OVER=1)は、未送信の記録を消さずに引き継ぐ。
+# 消さない選択でも、いま溜まっている件数だけは実測して見せる(測れなければ「件数は確認できません」)。
+child_sd_carry_over() {
+    [ "${CHILD_SD_CARRY_OVER:-}" = "1" ]
+}
+
+child_sd_carry_notice() {
+    local root="${1:?}" plan
+    plan="$(child_sd_reset_run plan --root "$root" 2>/dev/null)" || plan=""
+    echo
+    printf '%s\n' "$plan" | child_sd_effects show sd_same --counts -
+    echo "未送信の記録は消さずに引き継ぎます(SD の記録には何もしません)。"
+}
+
+# 書き込みの完了を保証する: sync → 対象の rootfs をアンマウント。
+# 途中で外す/電源が落ちると、ファイルの一部が NUL のまま残る(2026-11-12 実機)。
+# 0=外してよい。非0なら「まだ外さないでください」と手順を出す。利用者が先にマウント済みでも、
+# sync は必ず行い、アンマウントを試す。失敗したら「書き込み完了」とは言わない。
+child_sd_finish_write() {
+    local root="${1:?}" dev=""
+    if ! sync; then
+        child_sd_not_yet "sync(書き込みの確定)に失敗しました"
+        return 1
+    fi
+    if ! mountpoint -q "$root" 2>/dev/null; then
+        child_sd_not_yet "$root はカードのマウント先として確認できないため、自動では外せません"
+        return 1
+    fi
+    if command -v udisksctl >/dev/null 2>&1; then
+        dev="$(findmnt -n -o SOURCE -M "$root" 2>/dev/null)"
+        if [ -z "$dev" ] || ! udisksctl unmount -b "$dev" >/dev/null 2>&1; then
+            child_sd_not_yet "udisksctl でアンマウントできませんでした"
+            return 1
+        fi
+    elif ! umount "$root" 2>/dev/null; then
+        child_sd_not_yet "umount でアンマウントできませんでした"
+        return 1
+    fi
+    if mountpoint -q "$root" 2>/dev/null; then
+        child_sd_not_yet "アンマウントしたはずのカードがまだ使用中です"
+        return 1
+    fi
+    return 0
+}
+
+child_sd_not_yet() {
+    echo "❌ まだ外さないでください。$1。" >&2
+    echo "  書き込みが終わっていない可能性があります。次の順で確認してください:" >&2
+    echo "  1) ファイルマネージャでカードの「取り出し」(またはマウント解除)を行う" >&2
+    echo "  2) 解除できたと表示されてから、カードを外す" >&2
+    echo "  3) 解除できないときは、開いている画面を閉じてから、もう一度この操作をやり直す" >&2
+}
+
 child_sd_prepare() {
     local root="${1:?}" pub="${2:?}" ssid="${3:?}" psk="${4:?}"
     local gw="${5:-10.42.0.1}"
     child_sd_is_child_root "$root" || return 1
     child_sd_check_send_target "$root" || return 1  # 何か書く前に JSON を検査
+    # Wi-Fi や鍵より先に空にする。失敗したら AP 情報は書かない = SD は旧 AP にしか繋がらず、
+    # 旧拠点の記録は新しいハブへ漏れない。
+    if ! child_sd_carry_over; then
+        child_sd_reset_apply "$root" || return 1
+    fi
     child_sd_install_pubkey "$root" "$pub" || return 1
     child_sd_write_wifi "$root" "$ssid" "$psk" || return 1
     child_sd_disable_other_wifi "$root" || return 1
@@ -327,12 +548,21 @@ main() {
     echo "  ホスト名と局番号はそのままにします。"
     echo "  このハブの公開鍵と AP（$ssid）を書き込みます。"
     echo "  記録の送り先は、このハブの $gw に揃えます。"
+    if child_sd_carry_over; then
+        echo "  未送信の記録も引き継ぎます(同じ工場Wi-Fiの拠点の子として扱います)。"
+    else
+        echo "  未送信の記録は、件数を見せて確認したうえで消します"
+        echo "  (別の拠点の記録を、この拠点のOracleへ送らないため)。"
+    fi
     if [ "$(id -u)" -ne 0 ]; then
         # sudo すると HOME が /root になる。公開鍵のパスと HOME を明示して渡す。
+        # 消去の確認を省く CHILD_SD_RESET_YES は、利用者が明示したときだけ引き継ぐ。
         sudo env CHILD_SD_PUBKEY="$pub" HOME="$HOME" \
+            ${CHILD_SD_RESET_YES:+CHILD_SD_RESET_YES="$CHILD_SD_RESET_YES"} \
+            ${CHILD_SD_CARRY_OVER:+CHILD_SD_CARRY_OVER="$CHILD_SD_CARRY_OVER"} \
             bash "$PREPARE_REPO_DIR/scripts/prepare-child-sd.sh" "$root" "$gw" || return 1
         echo
-        echo "SD を外して子Pi に挿し、電源を入れてください。"
+        echo "画面に「外してよい」と出てから、SD を外して子Pi に挿し、電源を入れてください。"
         echo "起動したらデスクトップの「子をこのハブへ付ける」を開き、"
         echo "  1) すでに動いている子を移す → 3) 子はもうこのハブの AP に繋がっている"
         echo "を選んでください（トップの番号 3 はありません）。"
@@ -340,8 +570,20 @@ main() {
         read -r -p "Enterで閉じる " _
         return 0
     fi
+    # 件数を見せて はい/いいえ。ここで止まれば SD は何も変更されない。
+    if child_sd_carry_over; then
+        child_sd_carry_notice "$root"
+    else
+        child_sd_reset_confirm "$root" || return 1
+    fi
     child_sd_prepare "$root" "$pub" "$ssid" "$psk" "$gw" || return 1
-    echo "✅ 書き込みました。SD を外して子Pi に挿してください。"
+    echo "書き込みました。カードの書き込みを確定しています。まだ外さないでください…"
+    child_sd_finish_write "$root" || return 1
+    if child_sd_carry_over; then
+        echo "✅ 外してよい: 書き込みが終わりました。未送信の記録は引き継いでいます。SD を外して子Pi に挿してください。"
+    else
+        echo "✅ 外してよい: 書き込みが終わりました。未送信の記録は消してあります。SD を外して子Pi に挿してください。"
+    fi
 }
 
 [[ "${BASH_SOURCE[0]}" == "$0" ]] && main "$@"

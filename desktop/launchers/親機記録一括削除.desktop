@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=親機記録一括削除
+Comment=確認後に親機のMosquittoとSQLiteの記録を一括削除
+Exec=lxterminal -t "親機記録一括削除" -e bash __TOOLS_DIR__/clear-parent-records.sh
+Icon=edit-clear
+Terminal=false
+Categories=Settings;

@@ -1,13 +1,18 @@
 # Presence Logger
 
 Raspberry Pi 5 上で USB カメラの映像から人物の在/不在を検出し、Oracle DB に
-**確実に1回だけ（Exactly-once）** ENTER/EXIT イベントを書き込む常駐アプリ。
+ENTER/EXIT イベントや子機の記録を永続化し、Oracle DBへ配送する常駐アプリ。
 接続中の WiFi SSID によって SNTP サーバ・Oracle 接続先が自動で切り替わる。
+
+## 操作手順
+
+- [子ラズパイのプログラム一括更新（操作・事前準備・復旧）](docs/CHILD-UPDATE.md)
+- [親機の移設・増設、オフライン導入](portable/README.md)
 
 ## 特徴
 
-- **Exactly-once 保証**: 電源断・ネット切断・DB 一時停止下でも、復旧後に **ちょうど1回**だけ書き込み
-- **既存スキーマに変更不要**: `MERGE INTO` を使った冪等 INSERT で、ユニークキー追加なしに重複防止
+- **永続化と再送**: 電源断・ネット切断・DB 一時停止時の記録を保存し、復旧後に再送。Oracleの既存業務キーで冪等書き込みを行う
+- **既存スキーマに変更不要**: `MERGE INTO` を用い、既存表の業務キーで重複を抑止する。厳密な一意性は実テーブルの制約に依存する
 - **WiFi 切替で接続先切替**: 工場間移動・ネットワーク切替で自動的に正しい DB へ
 - **Cloud ADB / オンプレ Oracle 両対応**: Wallet 接続（Thin mode）と直接接続を `profiles.yaml` で切替
 - **常時稼働設計**: Pi 5 + USB カメラ + Docker Compose + systemd で起動/再起動/障害復旧を自動化

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # setup-dongle-ap.sh — ドングル wlan1 を AP(親機)にして、複数の子ラズパイを 1:多 で接続。
 #   - 内蔵 wlan0（工場/Oracle）はそのまま
-#   - wlan1 は AP 専用。10.42.0.1/24 + dnsmasq(DHCP) を NetworkManager(shared) が用意
+#   - wlan1 は AP 専用。AP_GW_IP(既定 10.42.0.1/24) + dnsmasq(DHCP) を NetworkManager(shared) が用意
 #   - NAT/インターネット共有はしない（子Pi <-> このPi のローカル通信用）
 # 実行: sudo bash desktop/presence-tools/setup-dongle-ap.sh
 set -uo pipefail
@@ -12,9 +12,19 @@ AP_CONN="${AP_CONN:-presence-hub-ap}"
 AP_SSID="${AP_SSID:-presence-hub}"
 AP_BAND="${AP_BAND:-bg}"                   # bg=2.4GHz（APはこちらが確実）
 AP_CHANNEL="${AP_CHANNEL:-6}"
-# 未設定なら旧構成(ドングルを子機にしていた頃)の既定。空を渡すと手順1を飛ばす
+# 平時のインターネット接続(旧構成でドングルを子機にしていた頃の名残)。空を渡すと手順1を飛ばす
 # (ハブの bootstrap はこちら。HOME_SSID の自動接続を切ると遠隔操作を失う)。
-UFI_CONN="${UFI_CONN-UFI_103134}"
+# 未設定なら site.env の HOME_SSID(拠点ごとに違う。コードには書かない)。取れなければ空=手順1を飛ばす。
+if [[ -z "${UFI_CONN+x}" ]]; then
+    UFI_CONN="${HOME_SSID:-}"
+    if [[ -z "$UFI_CONN" ]]; then
+        # shellcheck source=desktop/presence-tools/_find-repo.sh
+        source "$(dirname "${BASH_SOURCE[0]}")/_find-repo.sh" 2>/dev/null \
+            && _repo="$(presence_repo_dir 2>/dev/null)" \
+            && UFI_CONN="$(grep -E '^HOME_SSID=' "${PRESENCE_SITE_ENV:-$_repo/site.env}" 2>/dev/null \
+                | tail -1 | cut -d= -f2- | sed 's/[[:space:]]*#.*//')"
+    fi
+fi
 # PSK はファイルに書かない。実行時に secrets.env(0600 root) から読む。
 # 上書きしたい場合のみ環境変数 AP_PSK を渡す。
 SECRETS_ENV="${SECRETS_ENV:-/etc/presence-logger/secrets.env}"

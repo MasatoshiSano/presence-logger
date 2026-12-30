@@ -5,6 +5,10 @@
 # 入っていない。im-config の auto フォールバックが偶然 fcitx5 を拾って動いて
 # いるだけなので、あのファイルを複製してはいけない。im-config に生成させる。
 set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "$HERE/../.." && pwd)"
+# shellcheck source=scripts/lib/offline-kit.sh
+source "$REPO_DIR/scripts/lib/offline-kit.sh"
 
 ime_packages() {
     cat <<'EOF'
@@ -58,6 +62,9 @@ EOF
 main() {
     local user="${SUDO_USER:-$USER}" home
     home="$(getent passwd "$user" | cut -d: -f6)"
+
+    # USB のオフライン部品があれば apt の参照先をキットだけにする(単体実行でも同じ)
+    offline_kit_enter "$REPO_DIR" || return 1
 
     echo "==> パッケージを導入"
     apt-get update

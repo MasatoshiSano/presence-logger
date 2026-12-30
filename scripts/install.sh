@@ -64,8 +64,14 @@ PY
 # come first and win on the closed network; these are tried only on timeout.
 PUBLIC_NTP_FALLBACK="ntp.nict.jp time.cloudflare.com"
 
+TIMESYNC_CONF=/etc/systemd/timesyncd.conf
+if [[ -f "$REPO_DIR/.portable-role" ]]; then
+    # A new installation may share this OS with other applications.
+    install -d -m 755 /etc/systemd/timesyncd.conf.d
+    TIMESYNC_CONF=/etc/systemd/timesyncd.conf.d/70-presence-logger.conf
+fi
 if [[ -n "$SNTP_SERVERS" ]]; then
-    cat >/etc/systemd/timesyncd.conf <<EOF
+    cat >"$TIMESYNC_CONF" <<EOF
 [Time]
 NTP=$SNTP_SERVERS $PUBLIC_NTP_FALLBACK
 FallbackNTP=$PUBLIC_NTP_FALLBACK
@@ -73,7 +79,7 @@ EOF
     systemctl restart systemd-timesyncd
     echo "configured timesyncd with: $SNTP_SERVERS $PUBLIC_NTP_FALLBACK"
 else
-    cat >/etc/systemd/timesyncd.conf <<EOF
+    cat >"$TIMESYNC_CONF" <<EOF
 [Time]
 NTP=$PUBLIC_NTP_FALLBACK
 EOF
@@ -84,6 +90,8 @@ fi
 # Install the systemd unit if present.
 if [[ -f "$REPO_DIR/systemd/presence-logger.service" ]]; then
     cp "$REPO_DIR/systemd/presence-logger.service" /etc/systemd/system/presence-logger.service
+    cp "$REPO_DIR/systemd/presence-logger-recovery.service" /etc/systemd/system/presence-logger-recovery.service
+    cp "$REPO_DIR/systemd/presence-logger-recovery.timer" /etc/systemd/system/presence-logger-recovery.timer
     systemctl daemon-reload
     echo "installed systemd unit: /etc/systemd/system/presence-logger.service"
 fi

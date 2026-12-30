@@ -8,6 +8,7 @@ deploy-child.sh のロールバック処理へ到達しなかった。実機で�
 「そもそも起動しない」を取りこぼしていた。不良リリースで service が起動しない場合、
 新コードが載ったまま子が壊れて残る。
 """
+import base64
 import os
 
 from scripts.tests.shellhelp import REPO_ROOT, run_bash
@@ -62,6 +63,9 @@ def test_deploy_child_attempts_rollback_when_restart_fails(fake_bin, tmp_path):
     fake_bin("rsync", "exit 0")
     fake_bin("curl", "exit 7")  # web_server も応答しない = 不健全
     env = dict(os.environ)
+    key = tmp_path / "presence-hub-public.key"
+    key.write_text(base64.b64encode(b"x"*32).decode())
+    env["HUB_PUBLIC_KEY"] = str(key)
     env["HEALTH_STABLE_WAIT"] = "0"
     env["MODEL_READY_WAIT"] = "0"
     env["REPO_DIR"] = str(REPO_ROOT)
@@ -71,7 +75,7 @@ def test_deploy_child_attempts_rollback_when_restart_fails(fake_bin, tmp_path):
     assert "ロールバック" in out, out
 
 
-def test_deploy_child_still_succeeds_when_everything_healthy(fake_bin):
+def test_deploy_child_still_succeeds_when_everything_healthy(fake_bin, tmp_path):
     """退行防止: 正常時は今までどおり成功すること。"""
     fake_bin("ssh", """
 cmd="$*"
@@ -85,6 +89,9 @@ exit 0
     fake_bin("rsync", "exit 0")
     fake_bin("curl", 'echo "{\\"status\\": \\"ready\\"}"')
     env = dict(os.environ)
+    key = tmp_path / "presence-hub-public.key"
+    key.write_text(base64.b64encode(b"x"*32).decode())
+    env["HUB_PUBLIC_KEY"] = str(key)
     env["HEALTH_STABLE_WAIT"] = "0"
     env["REPO_DIR"] = str(REPO_ROOT)
     proc = run_bash("scripts/deploy-child.sh", env=env, check=False)

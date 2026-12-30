@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # cleanup_himereap_rows.sh
-# One-shot: switch to HIME-H-REAP, POST /cleanup_range to oracle-jdbc to delete
+# One-shot: switch to the factory Wi-Fi (FACTORY_SSID in site.env), POST /cleanup_range to oracle-jdbc to delete
 # rows that were accidentally flushed during a previous verify-script run, then
-# restore UFI_103134. Sentinel rows (MK_DATE LIKE '2099%') are protected by
+# restore the home Wi-Fi. Sentinel rows (MK_DATE LIKE '2099%') are protected by
 # Main.java's hard-coded guard.
 #
 # Configuration: same env-override knobs as scripts/verify_himereap_oracle.sh.
@@ -20,19 +20,43 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# 拠点ごとの名前(工場WiFi・元のWiFi)は site.env が唯一の出どころ。
+# PROFILE_NAME / HOME_PROFILE を環境変数で渡せばそちらが優先。どちらも取れなければ
+# 既定名に落とさず止める。
+# shellcheck source=scripts/lib/site-names.sh
+source "$REPO_DIR/scripts/lib/site-names.sh"
+_SITE_ENV="${PRESENCE_SITE_ENV:-$REPO_DIR/site.env}"
+site_names_load "$_SITE_ENV" || true   # FACTORY_IF / AP_IF も読む(環境変数の指定が最優先)
+if [[ -z "${PROFILE_NAME:-}" ]]; then
+    site_names_require_factory "$_SITE_ENV" "${PROFILES_YAML:-/etc/presence-logger/profiles.yaml}" || exit 1
+    PROFILE_NAME="$FACTORY_SSID"
+fi
+if [[ -z "${HOME_PROFILE:-}" ]]; then
+    HOME_PROFILE="$(site_env_value "$_SITE_ENV" HOME_SSID)"
+    if [[ -z "$HOME_PROFILE" ]]; then
+        echo "FAIL: 元のWiFi名を決められません。site.env に HOME_SSID を書くか、HOME_PROFILE=<接続名> を付けてください ($_SITE_ENV)" >&2
+        exit 1
+    fi
+fi
+
+# 工場網に使う無線は名前(wlan0/wlan1)でなく、ドライバ(内蔵 brcmfmac)で決める。
+# 見つからなければここで止まる(別の無線へ黙って落とさない)。
+# shellcheck source=scripts/lib/wifi-role.sh
+source "$REPO_DIR/scripts/lib/wifi-role.sh"
+FACTORY_IF="$(wifi_role_factory)" || exit 1
+wifi_role_show "$FACTORY_IF" "" >&2
 TS="$(date +%Y%m%dT%H%M%S)"
 LOG="/tmp/cleanup-himereap-${TS}.log"
 
-PROFILE_NAME="${PROFILE_NAME:-HIME-H-REAP}"
 PROFILES_YAML="${PROFILES_YAML:-/etc/presence-logger/profiles.yaml}"
 SECRETS_ENV="${SECRETS_ENV:-/etc/presence-logger/secrets.env}"
-HOME_PROFILE="${HOME_PROFILE:-UFI_103134}"
 TMP_PROFILE="${TMP_PROFILE:-${PROFILE_NAME}-cleanup}"
 CONTAINER="${CONTAINER:-presence-oracle-jdbc}"
 SIDECAR_IN="${SIDECAR_IN:-http://127.0.0.1:8086}"
 
 # The deletion window. Defaults target the leak documented during the
-# 2026-06-04 deployment (UFI rows that flushed at 17:34). Override via env.
+# 2026-06-04 deployment (home-Wi-Fi rows that flushed at 17:34). Override via env.
 MK_DATE_FROM="${MK_DATE_FROM:-20260604170000}"
 MK_DATE_TO="${MK_DATE_TO:-20260604173000}"
 
@@ -117,7 +141,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-log "== presence-logger HIME-H-REAP cleanup =="
+log "== presence-logger $PROFILE_NAME cleanup =="
 log "delete window: MK_DATE $MK_DATE_FROM .. $MK_DATE_TO"
 log "delete key   : STA_NO=$STA1/$STA2/$STA3 (from profiles.yaml)"
 log "table        : $ORACLE_TABLE @ jdbc:oracle:thin:@$ORACLE_HOST:$ORACLE_PORT/$ORACLE_SVC"
@@ -129,7 +153,7 @@ log "step 2: nmcli connection (re)create $TMP_PROFILE"
 if nmcli -t -f NAME connection show | grep -Fxq "$TMP_PROFILE"; then
     nmcli connection delete "$TMP_PROFILE" >>"$LOG" 2>&1 || true
 fi
-nmcli connection add type wifi con-name "$TMP_PROFILE" ifname wlan0 \
+nmcli connection add type wifi con-name "$TMP_PROFILE" ifname "$FACTORY_IF" \
     ssid "$HIME_SSID" \
     802-11-wireless.hidden yes \
     802-11-wireless-security.key-mgmt wpa-psk \
@@ -147,8 +171,8 @@ nmcli connection up "$TMP_PROFILE" >>"$LOG" 2>&1 || { log "FAIL: bring up $TMP_P
 sleep 4
 # dual-WiFi構成では wlan1 が常時 presence-hub AP として「active」に見えるため、
 # `nmcli dev wifi` の先頭yes行を拾うと AP を誤検出し、正しく工場網へ繋がっていても
-# 必ずここで exit 2 になる。工場網は wlan0 固定なので wlan0 の ESSID だけを見る。
-ACTUAL_SSID="$(iwgetid -r "${IFNAME:-wlan0}" 2>/dev/null)"
+# 必ずここで exit 2 になる。工場網は工場側(内蔵)の無線だけなので、その ESSID だけを見る。
+ACTUAL_SSID="$(iwgetid -r "$FACTORY_IF" 2>/dev/null)"
 log "active SSID after switch: $ACTUAL_SSID"
 [[ "$ACTUAL_SSID" == "$HIME_SSID" ]] || { log "FAIL: SSID mismatch"; exit 2; }
 

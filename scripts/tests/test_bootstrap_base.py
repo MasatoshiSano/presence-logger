@@ -1,6 +1,6 @@
 """フェーズ20(基盤)を検証する。
 
-python3-yaml はシステムの python3 に要る(install.sh・connect-hime-h-reap.sh・
+python3-yaml はシステムの python3 に要る(install.sh・connect-factory-wifi.sh・
 show-recent-records.sh・pipeline_monitor が venv ではなくシステム側で yaml を
 読むため)。ここが抜けると後段が全部落ちる。
 """

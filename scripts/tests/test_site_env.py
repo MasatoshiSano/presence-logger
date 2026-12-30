@@ -382,3 +382,30 @@ def test_origin_replace_allows_same_hostname_and_ip(tmp_path):
         env=env, check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_origin_rejection_messages_call_it_the_copy_source(tmp_path):
+    """画面に出る文言は「コピー元のラズパイ」。「親機」とは呼ばない。"""
+    origin = tmp_path / "origin.env"
+    origin.write_text(
+        "ORIGIN_HOSTNAME=raspberrypi5\n"
+        "ORIGIN_FACTORY_IP=172.22.13.18/24\n"
+        "ORIGIN_AP_SSID=presence-hub\n",
+        encoding="utf-8",
+    )
+    body = VALID.replace("HUB_HOSTNAME=presence-hub-2", "HUB_HOSTNAME=raspberrypi5")
+    body = body.replace("AP_SSID=presence-hub-2-hub", "AP_SSID=presence-hub")
+    env_file, inv = _write(tmp_path, body=body)
+    env = dict(os.environ)
+    env["CHILDREN_CONF"] = str(inv)
+    env["ORIGIN_ENV_PATH"] = str(origin)
+    proc = run_bash(
+        f'{SOURCE}; site_env_load "{env_file}" && site_env_validate',
+        env=env, check=False,
+    )
+    assert proc.returncode != 0
+    assert "HUB_HOSTNAME がコピー元のラズパイと同じです" in proc.stderr
+    assert "FACTORY_IP がコピー元のラズパイと同じです" in proc.stderr
+    assert "AP_SSID がコピー元のラズパイと同じです" in proc.stderr
+    assert "親機" not in proc.stderr
+    assert "ORIGIN_REPLACE=1" in proc.stderr

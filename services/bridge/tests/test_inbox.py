@@ -142,3 +142,12 @@ def test_delete_sent_keeps_received(tmp_path: Path):
     assert set(dropped) == {"old", "mid"}
     remaining = {r.event_id for r in repo.all_rows()}
     assert remaining == {"new", "open"}
+
+
+def test_ring_limit_never_discards_unsent_events(tmp_path: Path):
+    repo = InboxRepository(tmp_path / "capacity.db")
+    repo.init()
+    for event_id in ("a", "b", "c"):
+        repo.insert_received(_evt(event_id))
+    assert repo.ring_evict(max_rows=1) == 0
+    assert {row.event_id for row in repo.all_rows()} == {"a", "b", "c"}

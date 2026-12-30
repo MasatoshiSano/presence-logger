@@ -472,3 +472,27 @@ def test_cli_archive_never_overwrites(tmp_path):
     module.archive_file(source, archive)
     assert (archive / "rows.csv").read_text() == "old"
     assert sorted(p.read_text() for p in archive.iterdir()) == ["new", "old"]
+
+
+def test_device_ack_signature_and_topic_are_required(tmp_path, monkeypatch):
+    from services.bridge.src.clock_authority import ClockAuthority
+
+    authority = ClockAuthority(tmp_path/'key')
+    monkeypatch.setenv('PRESENCE_HUB_PUBLIC_KEY',str(tmp_path/'presence-hub-public.key'))
+    store = DeliveryStore(tmp_path/'child.db','hub/presence/record')
+    client = Client(ack=False)
+    transport = AckSession(client,'presence/record',store,timeout=0.001,target_device='child')
+    transport._on_connect(client,None,None,0)
+    transport._on_subscribe(client,None,7,[2,2])
+    assert transport.send(REC) == SendOutcome.PENDING
+    assert client.published[0]['ack_mode']=='device'
+    topic='presence/record/ack/child'
+    result={'event_id':'one','mk_date_committed':REC['mk_date'],'committed_at_iso':'2026-09-23T12:00:00Z'}
+    def notify(t,payload):
+        transport._on_message(client,None,SimpleNamespace(topic=t,payload=json.dumps(payload).encode(),retain=False))
+    notify(topic,result)
+    assert store.get('one').status=='pending'
+    notify(topic,authority.sign_message('presence/record/ack/other',result))
+    assert store.get('one').status=='pending'
+    notify(topic,authority.sign_message(topic,result))
+    assert store.get('one').status=='acked'

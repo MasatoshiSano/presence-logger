@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=フリート監視
+Name[ja]=フリート監視
+Comment=子Pi の一覧と状況を見る・不要な子を一覧から外す
+Exec=bash __TOOLS_DIR__/fleet-monitor.sh __REPO_DIR__
+Icon=network-workgroup
+Terminal=false
+Categories=Network;

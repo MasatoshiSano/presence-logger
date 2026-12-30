@@ -45,6 +45,9 @@ class ProfileResolver:
             return ResolverDecision(action="drop", profile_name=None)
         return ResolverDecision(action="hold", profile_name=None)
 
+    def known_profiles(self) -> tuple[str, ...]:
+        return tuple(self._profiles)
+
     def get(self, profile_name: str) -> dict[str, Any]:
         return self._profiles[profile_name]
 

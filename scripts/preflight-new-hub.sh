@@ -137,15 +137,16 @@ preflight_modprobe_verdict() {
 # 50-ap.sh は UFI_CONN を空にして戻り先を保持する。AP_IF は切断し、
 # 同名の AP 接続を作り直す。
 preflight_nm_verdict() {
-    local ap_if="${1:-wlan1}" home="${2:-}" active="${3:-}" name dev users=()
+    local ap_if="${1:-}" home="${2:-}" active="${3:-}" name dev users=() label
+    label="${ap_if:-子Pi用ドングル（内蔵以外の無線）}"
     while IFS=: read -r name dev; do
         [ -n "$name" ] || continue
-        [ "$dev" = "$ap_if" ] || continue
+        [ -n "$ap_if" ] && [ "$dev" = "$ap_if" ] || continue
         users+=("今 ${ap_if} を使っている接続「${name}」は作成・作り直す場合に切断されます")
     done <<< "$active"
-    _pf WARN network "${ap_if} に子Pi用の AP を作ります（フェーズ50）" \
+    _pf WARN network "${label} に子Pi用の AP を作ります（フェーズ50）" \
         "戻り先 Wi-Fi「${home:-（site.env の HOME_SSID。未作成）}」の autoconnect は変更しません（UFI_CONN は空）。" \
-        "AP を作成・作り直す場合、${ap_if} を nmcli device disconnect します（既存の自APは通常スキップ）。" \
+        "AP を作成・作り直す場合、${label} を nmcli device disconnect します（既存の自APは通常スキップ）。" \
         "${users[@]}"
 }
 
@@ -189,11 +190,13 @@ preflight_ime_verdict() {
 
 # $1: / の空き（KiB）
 # イメージを docker load すると展開後およそ 3GB、apt でさらに 1GB 程度。
+# オフライン USB のコピー(約1.2GB)と apt リポジトリの展開で +1.5GiB を見込み、下限は 6.5GiB。
+# (copy-hub-from-usb.sh の copy_preflight_disk_block が同じ値で BLOCK に格上げする)
 preflight_disk_verdict() {
     local kib="${1:-0}" gib
     gib=$(( kib / 1024 / 1024 ))
-    if [ "$kib" -lt $(( 5 * 1024 * 1024 )) ]; then
-        _pf WARN disk "/ の空きが ${gib}GiB です。5GiB 未満だとイメージの展開で詰まります"
+    if [ "$kib" -lt $(( 6815744 )) ]; then   # 6.5 GiB = 6.5 * 1024 * 1024 KiB
+        _pf WARN disk "/ の空きが ${gib}GiB です。6.5GiB 未満だとイメージの展開で詰まります"
     else
         _pf INFO disk "/ の空きは ${gib}GiB です"
     fi
@@ -201,11 +204,12 @@ preflight_disk_verdict() {
 
 # $1: AP にする IF  $2: その IF があれば名前、無ければ空
 preflight_wlan1_verdict() {
-    local ap_if="${1:-wlan1}" found="${2:-}"
+    local ap_if="${1:-}" found="${2:-}" label
+    label="${ap_if:-子Pi用ドングル（内蔵以外の無線）}"
     if [ -n "$found" ]; then
-        _pf INFO wifi "${ap_if} があります"
+        _pf INFO wifi "${label} があります"
     else
-        _pf INFO wifi "${ap_if} がまだありません（USB Wi-Fi ドングルはフェーズ30 までに挿す）"
+        _pf INFO wifi "${label} がまだありません（USB Wi-Fi ドングルはフェーズ30 までに挿す）"
     fi
 }
 
@@ -241,18 +245,67 @@ preflight_port1883_verdict() {
 }
 
 # $1: 導入済み Compose の版（無ければ空）  $2: Debian docker-compose の候補版
+# $4: USB のオフライン部品にある docker-compose の版（無ければ空）
 preflight_compose_verdict() {
-    local installed="${1:-}" candidate="${2:-}" engine=" ${3:-} "
+    local installed="${1:-}" candidate="${2:-}" engine=" ${3:-} " kitver="${4:-}"
     if [ -n "$installed" ]; then
         _pf OK compose "Compose ${installed} が入っています"
     elif [[ "$engine" == *" docker-ce "* ]]; then
         _pf WARN compose "docker-ce を保持するため Compose 導入もスキップされます" \
             "Compose パッケージが見つかりません。docker compose の動作を手動で確認・準備してください。"
+    elif [ -n "$kitver" ]; then
+        _pf OK compose "docker-compose は USB に同梱(版 ${kitver})"
     elif [ -z "$candidate" ] || [ "$candidate" = "(none)" ]; then
         _pf WARN compose "docker-compose を入れられる apt リポジトリがありません" \
             "フェーズ20 の apt-get install がまるごと失敗します。"
     else
         _pf OK compose "docker-compose ${candidate} を入れられます"
+    fi
+}
+
+# オフライン部品(Packages)にある docker-compose の版。無ければ何も出さない。
+# $1: .kit/offline のパス
+preflight_kit_compose_version() {
+    local pk="${1:-}/apt/Packages"
+    [ -s "$pk" ] || return 0
+    awk '/^Package: /{p=($2=="docker-compose")} p && /^Version: /{print $2; exit}' "$pk"
+}
+
+# USB のオフライン部品の点検（読み取りのみ。ネットも使わない）。
+# $1: .kit/offline  $2: offline-kit.sh のパス（無ければ空）  $3: フェーズの置き場
+# PREFLIGHT_SKIP_SUMS=1 のときはファイルの照合を省く（コピー直後に照合済みで、USB を読み直さないため）。
+preflight_offline_verdict() {
+    local kit="${1:-}" lib="${2:-}" bdir="${3:-}" n created problems="" list miss
+    if [ -z "$kit" ] || [ ! -f "$kit/kit-info.env" ]; then
+        _pf INFO "offline USB のパッケージ" "ありません（このキットはネットが要ります）"
+        return 0
+    fi
+    n="$(grep -c '^Package: ' "$kit/apt/Packages" 2>/dev/null || true)"
+    created="$(sed -n 's/^KIT_CREATED="\{0,1\}\([0-9-]\{10\}\).*/\1/p' "$kit/kit-info.env" | head -n1)"
+    if [ -n "$lib" ] && [ -f "$lib" ]; then
+        if [ "${PREFLIGHT_SKIP_SUMS:-}" != 1 ]; then
+            problems="$(bash -c 'source "$1"; offline_kit_verify_sums "$2"' _ "$lib" "$kit" 2>&1)" || true
+        fi
+        if [ -n "$bdir" ] && [ -d "$bdir" ]; then
+            list="$(mktemp)"
+            if bash -c 'source "$1"; BOOTSTRAP_DIR="$2" offline_kit_package_list "$2"' _ "$lib" "$bdir" > "$list" 2>/dev/null; then
+                miss="$(bash -c 'source "$1"; offline_kit_missing_packages "$2" "$3"' _ "$lib" "$kit/apt/Packages" "$list" 2>&1)" || true
+                [ -z "$miss" ] || problems+="${problems:+$'\n'}$miss"
+            fi
+            rm -f "$list"
+        fi
+    elif [ ! -s "$kit/apt/Packages" ]; then
+        problems="・パッケージ目録(Packages)が無い、または空です"
+    fi
+    if [ -n "$problems" ]; then
+        local -a lines
+        mapfile -t lines <<< "$problems"
+        _pf WARN "offline USB のパッケージ" "${n:-0}個 / 作成 ${created:-不明} / 欠落あり" "${lines[@]}" \
+            "このまま bootstrap-hub.sh を実行すると、何も入れずに止まります。コピー元のラズパイで USB を作り直してください。"
+    elif [ "${PREFLIGHT_SKIP_SUMS:-}" = 1 ]; then
+        _pf INFO "offline USB のパッケージ" "${n:-0}個 / 作成 ${created:-不明} / 欠落なし（ファイルの照合はコピー時に済み）"
+    else
+        _pf INFO "offline USB のパッケージ" "${n:-0}個 / 作成 ${created:-不明} / 欠落なし"
     fi
 }
 
@@ -307,16 +360,47 @@ preflight_site_value() {
     done
 }
 
+# AP にする無線の実名。site.env の AP_IF が auto/空なら、配る側のリポジトリの wifi-role.sh で
+# 内蔵以外の無線(USBドングル)を探す。決まらなければ空(= まだ挿していない・複数あるなど)。
+# 名前(wlan1 など)は推測しない。明示の名前はそのまま返す。
+preflight_resolve_ap_if() {
+    local want="${1:-}" src="${2:-}" lib
+    if [ -n "$want" ] && [ "$want" != auto ]; then
+        printf '%s\n' "$want"
+        return 0
+    fi
+    for lib in "${src:+$src/scripts/lib/wifi-role.sh}" "$(dirname "${BASH_SOURCE[0]}")/lib/wifi-role.sh"; do
+        [ -n "$lib" ] && [ -f "$lib" ] || continue
+        (
+            # shellcheck disable=SC1090
+            source "$lib" && AP_IF=auto wifi_role_ap 2>/dev/null
+        ) && return 0
+        return 0
+    done
+    return 0
+}
+
 main() {
     local here src etc home ap_if home_ssid pkgs installed compose_ver compose_cand
-    local names rc report port_lines port_rc
+    local names rc report port_lines port_rc kit_off kit_lib kit_bdir c
     here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     src="$(preflight_find_source "$here")"
     etc="${PREFLIGHT_ETC:-/etc}"
     home="${HOME}"
     ap_if="$(preflight_site_value AP_IF "$src" "$here" "$home")"
-    ap_if="${ap_if:-wlan1}"
+    ap_if="$(preflight_resolve_ap_if "$ap_if" "$src")"   # 空 = まだ決まらない(ドングル未接続など)
     home_ssid="$(preflight_site_value HOME_SSID "$src" "$here" "$home")"
+    kit_off="${PREFLIGHT_KIT_DIR:-}"
+    if [ -z "$kit_off" ]; then
+        for c in "$here/.kit/offline" "${src:+$src/.kit/offline}" "$home/projects/presence-logger/.kit/offline"; do
+            [ -n "$c" ] && [ -f "$c/kit-info.env" ] && { kit_off="$c"; break; }
+        done
+    fi
+    for c in "${src:+$src/scripts/lib/offline-kit.sh}" "$here/lib/offline-kit.sh"; do
+        [ -n "$c" ] && [ -f "$c" ] && { kit_lib="$c"; break; }
+    done
+    kit_bdir=""
+    [ -n "$src" ] && [ -d "$src/scripts/bootstrap" ] && kit_bdir="$src/scripts/bootstrap"
 
     pkgs="$(dpkg-query -W -f='${db:Status-Abbrev}\t${Package}\t${Version}\n' \
         docker.io docker-ce docker-ce-cli containerd.io docker-ce-rootless-extras \
@@ -334,7 +418,8 @@ main() {
 
     report="$(
         preflight_docker_verdict "$installed"
-        preflight_compose_verdict "$compose_ver" "$compose_cand" "$(tr '\n' ' ' <<< "$installed")"
+        preflight_compose_verdict "$compose_ver" "$compose_cand" "$(tr '\n' ' ' <<< "$installed")" \
+            "$(preflight_kit_compose_version "$kit_off")"
         preflight_repo_verdict "$home/projects/presence-logger"
         preflight_hostname_verdict "$(hostname 2>/dev/null)" \
             "$(preflight_site_value HUB_HOSTNAME "$src" "$here" "$home")"
@@ -348,9 +433,10 @@ main() {
         preflight_ime_verdict "$(grep -xE 'ibus|fcitx|uim' <<< "$installed")"
         preflight_disk_verdict "$(df -Pk / 2>/dev/null | awk 'NR==2 {print $4}')"
         preflight_wlan1_verdict "$ap_if" \
-            "$([ -e "/sys/class/net/$ap_if" ] && echo "$ap_if")"
+            "$([ -n "$ap_if" ] && [ -e "/sys/class/net/$ap_if" ] && echo "$ap_if")"
         preflight_containers_verdict "$names" "$rc"
         preflight_port1883_verdict "$port_lines" "$port_rc"
+        preflight_offline_verdict "$kit_off" "${kit_lib:-}" "$kit_bdir"
     )"
 
     echo "==> 新しいハブにする前の点検（$(hostname 2>/dev/null)）。何も変更しません"

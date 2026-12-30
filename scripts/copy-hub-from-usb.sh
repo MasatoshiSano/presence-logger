@@ -2,7 +2,10 @@
 # copy-hub-from-usb.sh — USB キットをこの Pi のホームへコピーし、初期設定アイコンを置く。
 #
 # コピーの後、画面で操作しているときは事前点検をしてから、ハブ初期設定をそのまま始める
-# （COPY_NO_WIZARD=1 で止められる）。
+# （COPY_NO_WIZARD=1 で止められる）。点検の BLOCK（と / の空き 6.5GiB 未満）だけ止め、
+# WARN は画面に出さず $dest/.kit/preflight.log に残す。
+# オフライン部品(.kit/offline)が入った USB では、コピー直後にコピー先で sha256sum -c を実行し、
+# USB の読み取りエラー・途中で抜いた等をその場で止める。
 # USB 上では copy-to-this-pi.sh という名前でも同じファイル。
 # FAT は実行ビットを落とすので、必ず `bash このファイル` で呼ぶ。
 set -uo pipefail
@@ -104,6 +107,37 @@ copy_as_user_prefix() {
     fi
 }
 
+# コピー先の .kit/offline を SHA256SUMS で照合する。USB の読み取りエラーや途中で抜いた場合、
+# コピーは「成功」に見えて中身が欠けるため、ここで止める。
+# $1: コピー先  $2: USB のキット(省略可)
+# 0=問題なし or オフライン部品の無いキット  1=欠落・破損・照合表なし(理由を表示)
+copy_verify_offline() {
+    local dest="$1" src="${2:-}" root="$1/.kit" off="$1/.kit/offline" sums out rc=0 bad n
+    # USB にあるのにコピー先に無い = コピー漏れ。どちらにも無ければオンライン前提のキット。
+    if [ ! -d "$off" ]; then
+        [ -n "$src" ] && [ -d "$src/.kit/offline" ] || return 0
+        echo "❌ USB が壊れているか、コピーが途中で止まりました（.kit/offline がコピー先にありません）" >&2
+        echo "   USB を挿し直して、もう一度「このUSBからコピー」を開いてください。" >&2
+        return 1
+    fi
+    sums="$off/SHA256SUMS"
+    if [ ! -s "$sums" ]; then
+        echo "❌ USB が壊れているか、コピーが途中で止まりました（照合表 .kit/offline/SHA256SUMS がありません）" >&2
+        echo "   USB を挿し直して、もう一度「このUSBからコピー」を開いてください。" >&2
+        return 1
+    fi
+    out="$(cd "$root" && sha256sum -c "offline/SHA256SUMS" 2>&1)" || rc=$?
+    n="$(grep -c ': OK$' <<< "$out" || true)"
+    if [ "$rc" -ne 0 ] || [ "${n:-0}" -eq 0 ]; then
+        bad="$(grep -v ': OK$' <<< "$out" | head -n 8 || true)"
+        echo "❌ USB が壊れているか、コピーが途中で止まりました（照合できたのは ${n:-0} ファイル）" >&2
+        [ -z "$bad" ] || { echo "   問題のあるファイル:" >&2; sed 's/^/     ・/' <<< "$bad" >&2; }
+        echo "   USB を挿し直して、もう一度「このUSBからコピー」を開いてください（初期設定は始めません）。" >&2
+        return 1
+    fi
+    echo "   ✅ コピーしたファイル ${n} 個を照合しました（欠け・壊れなし）"
+}
+
 copy_hub_from_usb() {
     local kit="$1" dest="$2" desk="$3"
     if [ ! -f "$kit/.kit/origin.env" ]; then
@@ -119,7 +153,12 @@ copy_hub_from_usb() {
         return 1
     fi
     mkdir -p "$dest/.kit"
+    if [ -d "$kit/.kit/offline" ]; then
+        echo "   ネット無しで導入するための部品(約1.2GB)をコピーします。USB の速さで数分〜十数分かかります。抜かずにお待ちください…"
+    fi
     kit_copy_dir "$kit/.kit" "$dest/.kit" || return 1
+    [ ! -d "$kit/.kit/offline" ] || echo "   コピーしたファイルを照合しています（1〜数分）…"
+    copy_verify_offline "$dest" "$kit" || return 1
     copy_fix_permissions "$dest"
     echo "✅ $dest へコピーしました"
     echo "   （この時点では AP もコンテナも起動していません）"
@@ -142,41 +181,106 @@ copy_find_preflight() {
     return 1
 }
 
+# 点検の出力から、指定した判定（| 区切り。例 "BLOCK"）の項目だけを、補足行つきで取り出す。
+# 項目は行頭の [BLOCK] [WARN] ... で始まり、字下げした行が補足。見出し・結論行は捨てる。
+copy_preflight_entries() {
+    awk -v want="|$2|" '
+        /^\[[A-Z]+\]/ { lvl = $1; gsub(/[][]/, "", lvl); keep = (index(want, "|" lvl "|") > 0); if (keep) print; next }
+        /^[ \t]/      { if (keep) print; next }
+        { keep = 0 }
+    ' <<< "$1"
+}
+
+# 画面に出す分: 点検の出力から WARN の項目（補足行つき）と「結論:」の行を取り除く。
+# WARN は止めない・画面に出さない方針で、「結論」は WARN を了承せよと読めるため。
+copy_preflight_screen() {
+    awk '
+        /^\[WARN\]/        { skip = 1; next }
+        /^\[[A-Z]+\]/      { skip = 0; print; next }
+        /^[ \t]/           { if (!skip) print; next }
+        /^結論:/           { skip = 1; next }
+        { skip = 0; print }
+    ' <<< "$1"
+}
+
+# / の空きが 6.5GiB 未満(本体 5GiB + オフライン部品 1.5GiB)という WARN だけは、画面で止める BLOCK に格上げする（空き不足は
+# 途中で詰まって半端な状態になるため）。他の WARN は格上げしない。
+# 該当しなければ何も出さない。出すときは BLOCK 項目と同じ形式（補足行つき）。
+copy_preflight_disk_block() {
+    local line gib need
+    line="$(grep -m1 '^\[WARN\] disk:' <<< "$1" || true)"
+    [ -n "$line" ] || return 0
+    gib="$(sed -n 's/.*空きが *\([0-9][0-9]*\) *GiB.*/\1/p' <<< "$line")"
+    if [ -n "$gib" ]; then
+        need=$((7 - gib))
+        [ "$need" -ge 1 ] || need=1
+        printf '[BLOCK] disk: / の空きが %sGiB しかありません（6.5GiB 以上が必要。あと約 %sGiB 足りません）\n' "$gib" "$need"
+    else
+        printf '[BLOCK] disk: / の空きが 6.5GiB 未満です（6.5GiB 以上が必要です）\n'
+    fi
+    printf '        イメージの展開で途中で止まり、中途半端な状態になるため、ここで止めました。\n'
+    printf '        ごみ箱・ダウンロード・使っていない大きなファイルを消して空きを増やすか、\n'
+    printf '        容量の大きい SD カードに入れ替えてから、デスクトップの「ハブ初期設定」をクリックしてください。\n'
+}
+
+# 点検の全文を保存する。WARN は画面に出さず、ここに残す（人が了承する関門にはしない）。
+# 保存先は $dest/.kit/preflight.log（毎回上書き）。保存できたら COPY_PREFLIGHT_LOG に入れる。
+copy_save_preflight_log() {
+    local dest="$1" user="$2" out="$3" log="$1/.kit/preflight.log"
+    COPY_PREFLIGHT_LOG=""
+    mkdir -p "$dest/.kit" 2>/dev/null || return 0
+    {
+        printf '# 事前点検 %s\n' "$(date -Iseconds)"
+        printf '%s\n' "$out"
+    } > "$log" 2>/dev/null || return 0
+    if [ -n "$user" ] && [ "$(id -u)" -eq 0 ]; then
+        chown "$user:$user" "$log" 2>/dev/null || true
+    fi
+    COPY_PREFLIGHT_LOG="$log"
+}
+
+copy_say_preflight_log() {
+    [ -n "${COPY_PREFLIGHT_LOG:-}" ] || return 0
+    echo "   事前点検の記録（注意事項を含む）: ${COPY_PREFLIGHT_LOG}"
+}
+
 # 戻り値: 0=始めてよい  1=始めない（理由は表示済み）
+# 止めるのは BLOCK（と、BLOCK に格上げした空き不足）だけ。WARN は画面に出さず、止めず、ログへ。
 copy_preflight_gate() {
-    local kit="$1" dest="$2" user="$3" home="$4" pf out rc
+    local kit="$1" dest="$2" user="$3" home="$4" pf out rc blocks disk
     local -a pre
+    COPY_PREFLIGHT_LOG=""
     if ! pf="$(copy_find_preflight "$kit" "$dest")"; then
         echo "   事前点検（preflight-new-hub.sh）がキットに無いため、点検せずに初期設定を始めます。"
         return 0
     fi
     mapfile -t pre < <(copy_as_user_prefix "$(id -u)" "$user" "$home")
     echo "── 事前点検（読み取りのみ）──"
-    out="$("${pre[@]}" bash "$pf" 2>&1)"; rc=$?
-    printf '%s\n' "$out"
+    # コピー直後にオフライン部品を照合済みなので、点検では USB を読み直さない
+    out="$(export PREFLIGHT_SKIP_SUMS=1; "${pre[@]}" bash "$pf" 2>&1)"; rc=$?
+    copy_save_preflight_log "$dest" "$user" "$out"
     case "$rc" in
-        0) ;;
-        2)
-            echo "🛑 事前点検で BLOCK が出たため、初期設定は始めません。"
-            echo "   上の [BLOCK] の行を解消してから、デスクトップの「ハブ初期設定」をクリックしてください。"
-            echo "   （コピーしたファイルはそのまま残っています。AP もコンテナも起動していません）"
-            return 1
-            ;;
+        0|2) ;;
         *)
+            copy_preflight_screen "$out"
             echo "🛑 事前点検を最後まで実行できませんでした（戻り値 $rc）。初期設定は始めません。"
             echo "   手で bash $pf を実行して確認してから、デスクトップの「ハブ初期設定」をクリックしてください。"
+            copy_say_preflight_log
             return 1
             ;;
     esac
-    if grep -q '^\[WARN\]' <<< "$out"; then
-        # read -p は stdin が端末でないと問いかけを出さないので、自分で出す。
-        printf '%s' "⚠ 上の WARN を読んで、了承できるなら Enter で初期設定を始めます（やめるときは Ctrl+C。後でアイコンからも始められます）: "
-        if ! read -r _; then
-            echo
-            echo "   入力を読めなかったので始めません。デスクトップの「ハブ初期設定」をクリックしてください。"
-            return 1
-        fi
+    blocks="$(copy_preflight_entries "$out" "BLOCK")"
+    disk="$(copy_preflight_disk_block "$out")"
+    copy_preflight_screen "$out"
+    if [ "$rc" -eq 2 ] || [ -n "$blocks" ] || [ -n "$disk" ]; then
+        [ -z "$disk" ] || printf '%s\n' "$disk"
+        echo "🛑 事前点検で BLOCK が出たため、初期設定は始めません。"
+        echo "   上の [BLOCK] の行を解消してから、デスクトップの「ハブ初期設定」をクリックしてください。"
+        echo "   （コピーしたファイルはそのまま残っています。AP もコンテナも起動していません）"
+        copy_say_preflight_log
+        return 1
     fi
+    echo "   BLOCK はありません。続けて初期設定を始めます。"
     return 0
 }
 
@@ -211,6 +315,7 @@ copy_maybe_launch_wizard() {
     if [ "$wrc" -ne 0 ]; then
         echo "⚠ ハブ初期設定は完了していません（戻り値 $wrc）。デスクトップの「ハブ初期設定」からやり直せます。"
     fi
+    copy_say_preflight_log
     echo "（もう一度 Enter を押すとこのウィンドウが閉じます）"
     return 0
 }
@@ -227,7 +332,7 @@ copy_self_kit() {
 
 main() {
     local kit="${1:-}" dest desk user home
-    user="${SUDO_USER:-$USER}"
+    user="${SUDO_USER:-${USER:-$(id -un)}}"
     home="$(getent passwd "$user" | cut -d: -f6)"
     home="${home:-$HOME}"
     dest="${COPY_DEST:-$home/projects/presence-logger}"

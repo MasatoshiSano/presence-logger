@@ -1,0 +1,14 @@
+# 65-presence-sd-automount.rules — USB につないだカードの ext4 だけ、自動マウントを許可する。
+#
+# Debian の 64-ext4.rules は、画面ロック中に悪意あるUSBを勝手に開かせない安全策として
+# ext2/3/4 に UDISKS_AUTO=0 を付ける。子ラズパイのSDカードを USB リーダーで挿すと、
+# bootfs(FAT) は開くのに rootfs(ext4) だけ開かないのはこのため。
+#
+# この規則は 64-ext4.rules より「後」(65 > 64)に評価され、次の条件がすべて揃うときだけ
+# UDISKS_AUTO を 1 に戻す。
+#   - ID_BUS=usb : udev の usb_id が付ける「USB 接続」の印。内蔵SD(mmcblk*)には付かない。
+#   - ID_FS_TYPE が ext2/ext3/ext4 : FAT など他の種類には何もしない。
+# 内蔵ディスクと、USB 以外の接続には一切効かない。
+#
+# 元に戻すには、このファイル 1 つを消す(/etc/udev/rules.d/65-presence-sd-automount.rules)。
+SUBSYSTEM=="block", ENV{ID_BUS}=="usb", ENV{ID_FS_TYPE}=="ext2|ext3|ext4", ENV{UDISKS_AUTO}="1"

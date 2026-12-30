@@ -22,7 +22,7 @@ WorkingDirectory=$REPO_DIR
 EOF
     if [ "${HUB_MODE:-0}" != "1" ]; then
         cat <<EOF
-# 起動時は検知(detector)を止めておく。検知は「HIME-H-REAP に接続」で開始する設計。
+# 起動時は検知(detector)を止めておく。検知は「工場WiFiに接続」で開始する設計。
 # （up -d で一旦起動するが直後に stop。manual stop なので restart policy では復帰しない）
 ExecStartPost=-/usr/bin/docker stop presence-detector
 EOF
@@ -48,6 +48,11 @@ main() {
     echo "==> [1/4] WorkingDirectory + 起動時 detector 停止 の drop-in を作成"
     mkdir -p "$DROPIN_DIR"
     autostart_dropin_body > "$DROPIN_DIR/override.conf"
+    if systemctl cat presence-logger-recovery.service >/dev/null 2>&1; then
+        mkdir -p /etc/systemd/system/presence-logger-recovery.service.d
+        printf '[Service]\nWorkingDirectory=%s\n' "$REPO_DIR" \
+            > /etc/systemd/system/presence-logger-recovery.service.d/override.conf
+    fi
     echo "    $DROPIN_DIR/override.conf"
 
     echo "==> [2/4] systemctl daemon-reload"

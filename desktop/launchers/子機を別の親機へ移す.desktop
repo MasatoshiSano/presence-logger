@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=子機を別の親機へ移す
+Comment=子機の記録と設定を保全して親機を変更
+Exec=lxterminal -t "子機を別の親機へ移す" -e /usr/bin/python3 __REPO_DIR__/scripts/handoff-parent.py
+Icon=network-workgroup
+Terminal=false
+Categories=Settings;

@@ -162,6 +162,14 @@ def _validate_oracle_section(name: str, oracle: dict[str, Any]) -> None:
         raise ConfigError(
             f"profile {name} ({cm}/{am}): missing required oracle key(s) {sorted(missing)}"
         )
+    from services.bridge.src.record import TABLE_NAME
+    if not isinstance(oracle.get("table_name"), str) or not TABLE_NAME.fullmatch(oracle["table_name"]):
+        raise ConfigError(f"profile {name}: oracle.table_name must be a valid Oracle table name")
+    if "record_tables" in oracle:
+        tables = oracle["record_tables"]
+        if (not isinstance(tables, list) or len(tables) > 100
+                or any(not isinstance(table, str) or not TABLE_NAME.fullmatch(table) for table in tables)):
+            raise ConfigError(f"profile {name}: oracle.record_tables must be a list of valid Oracle table names")
     if "upcmpflg" in oracle:
         # Optional per-profile UPCMPFLG bind value. Must be a plain integer
         # (no string-as-int). YAML loaders coerce bare numbers to int already;

@@ -9,14 +9,14 @@ import json
 import sys
 from pathlib import Path
 
-from fleet_ui import migrate, provision, send_target
-from fleet_ui.hostname import read_hub_hostname, suggest_hostname, validate_hostname
+from fleet_ui import child_reset_remote, migrate, provision, send_target
 from fleet_ui.discovery import (
     classify,
     load_known_macs,
     read_neighbors,
     resolve_inventory_ips,
 )
+from fleet_ui.hostname import read_hub_hostname, suggest_hostname, validate_hostname
 
 REPO = Path(__file__).resolve().parents[1]
 INVENTORY = REPO / "fleet" / "children.conf"
@@ -56,9 +56,47 @@ def cmd_list(args: list[str]) -> int:
 
 
 def cmd_take(args: list[str]) -> int:
-    if len(args) < 2:
+    """take <旧親> <子の名前> [--keep-unsent|--discard-unsent]
+
+    未送信の記録の扱いは必ず呼び出し側が決める(既定は消す側。迷ったら漏らさない)。"""
+    flags = [a for a in args if a.startswith("--")]
+    pos = [a for a in args if not a.startswith("--")]
+    if len(pos) < 2:
         return _emit({"ok": False, "message": "旧親と子の名前を指定してください"})
-    return _emit(migrate.take_payload(args[0], args[1], repo=REPO))
+    unknown = [f for f in flags if f not in ("--keep-unsent", "--discard-unsent")]
+    if unknown or len(flags) > 1:
+        return _emit({
+            "ok": False,
+            "message": "未送信の記録の扱いは --keep-unsent か --discard-unsent のどちらか1つです",
+        })
+    unsent = "keep" if flags == ["--keep-unsent"] else "discard"
+    return _emit(migrate.take_payload(pos[0], pos[1], repo=REPO, unsent=unsent))
+
+
+def cmd_judge_site(args: list[str]) -> int:
+    """judge-site <旧親>  旧親の工場 Wi-Fi 名がこのハブと同じかを調べるだけ(何も変えない)。"""
+    if not args:
+        return _emit(
+            {"ok": False, "verdict": "unknown", "message": "旧親のアドレスを指定してください"}
+        )
+    return _emit(migrate.judge_old_site(args[0], repo=REPO))
+
+
+def cmd_reset_plan(args: list[str]) -> int:
+    """子に溜まった未送信の記録を数えるだけ(何も変えない)。ウィザードが確認の前に表示する。
+
+    reset-plan <旧親> <子の名前>   旧親経由で数える(付け替え)
+    reset-plan --direct <子の IP>  このハブから直接数える(クローン増設・取り込み)
+    測れなければ total は null、summary は「件数は確認できません」(推測の数字は出さない)。"""
+    if args[:1] == ["--direct"]:
+        if len(args) < 2:
+            return _emit(child_reset_remote.plan_payload(False, "子の IP を指定してください", ""))
+        return _emit(provision.reset_plan_payload(args[1]))
+    if len(args) < 2:
+        return _emit(
+            child_reset_remote.plan_payload(False, "旧親と子の名前を指定してください", "")
+        )
+    return _emit(migrate.reset_plan_payload(args[0], args[1]))
 
 
 def cmd_candidates(_args: list[str]) -> int:
@@ -172,6 +210,8 @@ COMMANDS = {
     "pubkey": cmd_pubkey,
     "list": cmd_list,
     "take": cmd_take,
+    "reset-plan": cmd_reset_plan,
+    "judge-site": cmd_judge_site,
     "candidates": cmd_candidates,
     "suggest": cmd_suggest,
     "register": cmd_register,
@@ -185,7 +225,8 @@ def main(argv: list[str] | None = None) -> int:
     if not argv or argv[0] in ("-h", "--help"):
         print(
             "usage: python3 -m fleet_ui.child_cli "
-            "{status|pubkey|list|take|candidates|suggest|register|adopt|align} ...",
+            "{status|pubkey|list|take|reset-plan|judge-site|candidates|suggest|register"
+            "|adopt|align} ...",
             file=sys.stderr,
         )
         return 2

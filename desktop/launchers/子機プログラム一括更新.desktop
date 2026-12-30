@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=子機プログラム一括更新
+Comment=子機の設定と記録を保全してアプリを順次更新
+Exec=lxterminal -t "子機プログラム一括更新" -e bash __TOOLS_DIR__/update-children.sh
+Icon=system-software-update
+Terminal=false
+Categories=Settings;

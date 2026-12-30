@@ -25,6 +25,24 @@ ap_cidr_overlaps() {
     (( ($(_ap_ip2int "$a") & m) == ($(_ap_ip2int "$b") & m) ))
 }
 
+# ap_resolve_if [IF] — 子Pi用 AP の無線の実名を出す。IF(省略時は AP_IF)が空か auto なら、
+# wifi-role.sh の wifi_role_ap(内蔵以外の無線)で決める。明示の名前はそのまま返す。
+# 決められないとき(ドングル未接続・複数など)は何も出さず rc0。呼び出し側は
+# 「除外すべき自分の AP の経路はまだ無い」として扱う(名前を wlan1 などに固定して推測しない)。
+ap_resolve_if() {
+    local want="${1:-${AP_IF:-}}"
+    if [ -n "$want" ] && [ "$want" != auto ]; then
+        printf '%s\n' "$want"
+        return 0
+    fi
+    if ! declare -F wifi_role_ap >/dev/null; then
+        # shellcheck source=scripts/lib/wifi-role.sh
+        source "$(dirname "${BASH_SOURCE[0]}")/wifi-role.sh" 2>/dev/null || return 0
+    fi
+    AP_IF=auto wifi_role_ap 2>/dev/null || true
+    return 0
+}
+
 # AP のサブネット($1=AP_GW_IP, /24)と重なる相手を "dev cidr" で1行ずつ出す。
 # 何も出なければ安全。$2=AP_IF は自分の AP なので除く(再実行時に自分の経路を誤検出しない)。
 # 経路は `ip -4 -o route show table main`(default は宛先ではないので除く)、
@@ -66,7 +84,7 @@ ap_print_overlap_message() {
 ✖ 子Pi用の Wi-Fi(AP) を起動しません。
   この機械の別の接続と、AP のアドレスの範囲が重なっています。
 
-  AP の予定        : ${AP_IF:-wlan1}  ${gw}  (${base}.0 〜 ${base}.255)
+  AP の予定        : ${AP_IF:-auto}  ${gw}  (${base}.0 〜 ${base}.255)
 EOF2
     while read -r line; do
         [ -n "$line" ] && printf '  重なっている接続 : %s\n' "$line"

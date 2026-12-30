@@ -175,27 +175,27 @@ site_env_reject_origin() {
     local origin="${1:-$(site_env_origin_path)}"
     [ -f "$origin" ] || return 0
     site_env_load_origin "$origin" || return 1
-    # 親機を置き換える／別工場では、コピー元と同じホスト名・IP・AP名を許す。
+    # コピー元のラズパイを置き換える／別工場では、コピー元と同じホスト名・IP・AP名を許す。
     if [ "${ORIGIN_REPLACE:-}" = "1" ]; then
         return 0
     fi
     local errors=0
     if [ -n "${ORIGIN_HOSTNAME:-}" ] && [ "${HUB_HOSTNAME:-}" = "$ORIGIN_HOSTNAME" ]; then
-        echo "HUB_HOSTNAME が親機と同じです: $HUB_HOSTNAME" >&2
-        echo "  親機と共存するには別のホスト名にしてください" >&2
+        echo "HUB_HOSTNAME がコピー元のラズパイと同じです: $HUB_HOSTNAME" >&2
+        echo "  コピー元が動いたままなら別のホスト名にしてください（止めて置き換えるなら site.env に ORIGIN_REPLACE=1）" >&2
         errors=$((errors + 1))
     fi
     local new_ip="${FACTORY_IP%/*}" old_ip="${ORIGIN_FACTORY_IP%/*}"
     if [ -n "${ORIGIN_FACTORY_IP:-}" ] && [ -n "$new_ip" ] && [ "$new_ip" = "$old_ip" ]; then
-        echo "FACTORY_IP が親機と同じです: $new_ip" >&2
-        echo "  工場網で衝突します。情シスへ申請した別の固定IPを入れてください" >&2
+        echo "FACTORY_IP がコピー元のラズパイと同じです: $new_ip" >&2
+        echo "  コピー元が動いたままだと工場網で衝突します。止めて置き換えるなら site.env に ORIGIN_REPLACE=1" >&2
         errors=$((errors + 1))
     fi
     if [ -n "${ORIGIN_AP_SSID:-}" ] && [ "${AP_SSID:-}" = "$ORIGIN_AP_SSID" ]; then
         if [ "${ORIGIN_ALLOW_SAME_AP:-}" != "1" ]; then
-            echo "AP_SSID が親機と同じです: $AP_SSID" >&2
+            echo "AP_SSID がコピー元のラズパイと同じです: $AP_SSID" >&2
             echo "  子Pi がどちらのハブに付くか不定になります。別の AP 名にしてください" >&2
-            echo "  親機を置き換える／別工場なら site.env に ORIGIN_ALLOW_SAME_AP=1" >&2
+            echo "  コピー元を置き換える／別工場なら site.env に ORIGIN_ALLOW_SAME_AP=1" >&2
             errors=$((errors + 1))
         fi
     fi

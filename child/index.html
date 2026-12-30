@@ -3043,6 +3043,7 @@ function toggleSave(saveType) {
                     document.getElementById('send_user_input').value = data.username || '';
                     document.getElementById('send_topic_input').value = data.topic || 'signal_tower/log';
                     document.getElementById('send_port_input').value = data.port || 1883;
+                    document.getElementById('send_table_input').value = data.table_name || '';
                     document.getElementById('send_interval_input').value = data.interval || 600;
                     document.getElementById('time_sync_enabled_input').checked = !!data.time_sync_enabled;
                     document.getElementById('time_sync_interval_input').value = data.time_sync_interval || 3600;
@@ -3095,7 +3096,12 @@ function toggleSave(saveType) {
             fetch('/send_target_status')
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
-                    document.getElementById('send_target_pending').textContent = '未送信 ' + (data.pending || 0) + '行';
+                    var pendingText = data.pending == null ? '確認できません' : data.pending + '行';
+                    var delivery = data.delivery || {};
+                    document.getElementById('send_target_pending').textContent = 'ACK未確認 ' + pendingText
+                        + ' / 恒久失敗 ' + (delivery.nacked || 0) + '行'
+                        + ' / 旧送信未検証 ' + (delivery.legacy_unverified || 0) + '行'
+                        + ' / リセット除外（保存確認なし） ' + (delivery.reset_excluded || 0) + '行';
                     var last = document.getElementById('send_target_last');
                     if (data.last_time) {
                         last.textContent = '(' + data.last_time + ' ' + (data.last_result || '') + ')';
@@ -3113,6 +3119,7 @@ function toggleSave(saveType) {
                 host: document.getElementById('send_host_input').value.trim(),
                 username: document.getElementById('send_user_input').value.trim(),
                 topic: document.getElementById('send_topic_input').value.trim(),
+                table_name: document.getElementById('send_table_input').value.trim(),
                 port: parseInt(document.getElementById('send_port_input').value, 10) || 1883,
                 interval: parseInt(document.getElementById('send_interval_input').value, 10) || 600,
                 time_sync_enabled: document.getElementById('time_sync_enabled_input').checked,
@@ -3556,6 +3563,10 @@ function toggleSave(saveType) {
                 <input type="text" id="send_topic_input" class="wifi-input" placeholder="signal_tower/log">
             </div>
             <div class="wifi-form-row">
+                <span class="wifi-form-label">Oracleテーブル</span>
+                <input type="text" id="send_table_input" class="wifi-input" placeholder="空欄＝親機の標準テーブル">
+            </div>
+            <div class="wifi-form-row">
                 <span class="wifi-form-label">ユーザー名</span>
                 <input type="text" id="send_user_input" class="wifi-input" placeholder="（任意）">
             </div>
@@ -3571,7 +3582,7 @@ function toggleSave(saveType) {
             <div class="wifi-form-row">
                 <span class="wifi-form-label">時刻同期</span>
                 <label class="send-target-toggle">
-                    <input type="checkbox" id="time_sync_enabled_input"> 送信先ホストの時刻にPiを同期（起動時＋定期）
+                    <input type="checkbox" id="time_sync_enabled_input" checked disabled> 親機の時刻に同期（必須・起動時＋定期）
                 </label>
             </div>
             <div class="wifi-form-row">

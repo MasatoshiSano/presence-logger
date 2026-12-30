@@ -2,10 +2,10 @@
 ================================================================
 
 このPi(ハブ)は無線が2枚:
-  wlan0 = 内蔵(brcmfmac, 許可MAC)   … 工場網 HIME-H-REAP / Oracle 専用
+  wlan0 = 内蔵(brcmfmac, 許可MAC)   … 工場網(site.env の FACTORY_SSID) / Oracle 専用
   wlan1 = USBドングル(rtl8821au)    … 用途を切替（インターネット子機 or 親機AP）
 
-無線は2枚しかないので「wlan1常時AP + wlan0をUFI⇔工場で切替」で運用する。
+無線は2枚しかないので「wlan1常時AP + wlan0を平時のWiFi⇔工場で切替」で運用する。
 詳細な背景は docs/wifi-dongle-dual-wifi.md を参照。
 
 --- 初回だけ（ドライバ導入） -------------------------------------
@@ -21,29 +21,29 @@ ELECOM WDC-433DU2H2-B (RTL8811AU, 056e:4010) はカーネル非対応のため�
 --- AP(親機)を作る（子Pi用の独自WiFi） -------------------------
 PSK は secrets.env の WIFI_AP_PSK に入れておく（ファイルに直書きしない）。
        sudo bash desktop/presence-tools/setup-dongle-ap.sh
-  → SSID "presence-hub" / 2.4GHz ch6 / WPA2 / 10.42.0.1(DHCP=dnsmasq)
-  子Piは presence-hub に接続すれば 10.42.0.x を自動取得し、ハブ=10.42.0.1。
+  → SSID は site.env の AP_SSID / 2.4GHz ch6 / WPA2 / AP_GW_IP(既定 10.42.0.1。DHCP=dnsmasq)
+  子Piはその AP に接続すれば AP_GW_IP と同じ範囲の IP(既定 10.42.0.x)を自動取得し、ハブ=AP_GW_IP。
 
 --- 日常のモード切替（wlan1は常にAP） --------------------------
   開発:  sudo bash desktop/presence-tools/mode-dev.sh
-         wlan0=UFI(インターネット/Claude) + wlan1=AP   … ネットあり・子Piテスト可
+         wlan0=平時のWiFi(HOME_SSID。インターネット/Claude) + wlan1=AP   … ネットあり・子Piテスト可
   本番:  sudo bash desktop/presence-tools/mode-prod.sh
-         wlan0=HIME-H-REAP(工場/Oracle) + wlan1=AP     … ネット無し（SSH/Claudeは切断）
+         wlan0=工場WiFi(FACTORY_SSID。工場/Oracle) + wlan1=AP     … ネット無し（SSH/Claudeは切断）
 
 --- 子Pi → ハブ → Oracle のデータ経路 --------------------------
 ハブで mosquitto を子Piへ公開するには hub override を併用:
        docker compose -f docker-compose.yml -f docker-compose.hub.yml up -d
-(セキュリティ: 1883 は 10.42.0.1 だけにバインド＝工場網には晒さない)
-(注: 「HIME-H-REAP 接続」アイコンを使えば、AP起動とこの mosquitto 公開まで自動)
+(セキュリティ: 1883 は AP_GW_IP(既定 10.42.0.1)だけにバインド＝工場網には晒さない)
+(注: 「工場WiFiに接続」アイコンを使えば、AP起動とこの mosquitto 公開まで自動)
 
 経路は2種類:
- (A) 在席イベント: 子Pi(detector)を MQTT_HOST=10.42.0.1 で起動 → presence/event
-     (ENTER/EXIT) → bridge が profile の席番号で HHC001 へ。
+ (A) 在席イベント: 子Pi(detector)を MQTT_HOST=<AP_GW_IP> で起動 → presence/event
+     (ENTER/EXIT) → bridge が profile の席番号で Oracle(ORACLE_SERVICE)へ。
  (B) CSVレコード: 子Piの CSV 行(YYYYMMDDhhmmss,STA_NO1,STA_NO2,STA_NO3,T1_STATUS)を
      child-csv-to-mqtt.py が JSON 化して presence/record へ発行 → bridge が
-     「行の値そのまま」HHC001 へ MERGE(席番号もT1_STATUSもCSV側の値)。
+     「行の値そのまま」Oracle(ORACLE_SERVICE)へ MERGE(席番号もT1_STATUSもCSV側の値)。
      子Piでの起動例:
-       MQTT_HOST=10.42.0.1 DEVICE_ID=child-01 WATCH_DIR=~/outbox \
+       MQTT_HOST=<AP_GW_IP> DEVICE_ID=child-01 WATCH_DIR=~/outbox \
          python3 child-csv-to-mqtt.py
      ~/outbox に *.csv を置くと1行ずつ送信し、~/sent へ退避。冪等(再送しても
      二重記録されない)。bridge側設定は bridge.yaml の record: セクション。
