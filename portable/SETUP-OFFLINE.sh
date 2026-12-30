@@ -2,6 +2,15 @@
 # Run on the new Raspberry Pi from the copied bundle or USB.
 set -euo pipefail
 package="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# A file-manager launch without a terminal needs a visible terminal for sudo
+# and the result. The dedicated desktop launcher also uses this same script.
+if [ ! -t 0 ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+    command -v lxterminal >/dev/null || { echo 'LXTerminal が必要です'; exit 1; }
+    command_string="$(/usr/bin/python3 -c 'import shlex,sys; print("bash "+shlex.quote(sys.argv[1]))' "$package/SETUP-OFFLINE.sh")"
+    exec lxterminal -t "Presence Logger オフライン導入" -e "$command_string"
+fi
+finish() { if [ -t 0 ]; then echo; read -rp 'Enterキーで閉じる...' _ || true; fi; }
+trap finish EXIT
 if [ "$(id -un)" != pi ] || [ "$HOME" != /home/pi ]; then
     echo "pi アカウントで実行してください。すでにある別のユーザーは変更しません。"
     exit 1

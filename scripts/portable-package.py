@@ -190,6 +190,8 @@ def pack(source, output, include_camera, include_os=False):
         shutil.copy2(source / 'scripts/portable-package.py', stage / 'install.py')
         shutil.copy2(source / 'portable/README.md', stage / 'README.md')
         shutil.copy2(source / 'portable/SETUP-OFFLINE.sh', stage / 'SETUP-OFFLINE.sh')
+        shutil.copy2(source / 'portable/オフライン導入.desktop', stage / 'オフライン導入.desktop')
+        (stage / 'オフライン導入.desktop').chmod(0o755)
         shutil.copy2(source / 'portable/modules.json', stage / 'modules.json')
         if include_os:copy_os_dependencies(source,stage)
         print('Docker イメージを保存しています', flush=True)

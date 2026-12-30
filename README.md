@@ -8,6 +8,7 @@ ENTER/EXIT イベントや子機の記録を永続化し、Oracle DBへ配送す
 
 - [子ラズパイのプログラム一括更新（操作・事前準備・復旧）](docs/CHILD-UPDATE.md)
 - [親機の移設・増設、オフライン導入](portable/README.md)
+- [別の親機から子機を引き取る・移す](docs/CHILD-HANDOFF.md)
 
 ## 特徴
 

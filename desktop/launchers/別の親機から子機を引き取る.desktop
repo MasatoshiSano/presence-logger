@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=別の親機から子機を引き取る
+Comment=子機を選んで設定を保持し、旧記録の扱いを選択して引き取る
+Exec=lxterminal -t "別の親機から子機を引き取る" -e /usr/bin/python3 __REPO_DIR__/scripts/handoff-parent.py pull-ui
+Icon=network-workgroup
+Terminal=false
+Categories=Settings;

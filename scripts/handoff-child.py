@@ -12,6 +12,7 @@ import shlex
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,8 @@ SENDER='child-csv-to-mqtt.service'; DROP='/etc/systemd/system/child-csv-to-mqtt.
 KEY='presence-hub-public.key'; CLOCK='.local/state/presence-logger/clock-sync.json'
 QUEUES=('send_logs','outbox','ack.db','ack.db-wal','ack.db-shm','ack.db-journal','send_target_state.json',CLOCK)
 CONFIG=('send_target_config.json',KEY,'.ssh/authorized_keys')
+RECORD_DIRS=('logs','sent','nacked','images','raw_images','received_logs')
+POLICIES=('keep','discard')
 TERMINAL=('committed','rolledback'); MIN_FREE=2*1024**3
 
 
@@ -114,29 +117,137 @@ def preflight(req):
     if cfg.get('host')!=req['source']['gw'] or int(cfg.get('port',1883))!=1883 or cfg.get('topic','presence/record')!='presence/record':raise RuntimeError('旧親の送信先設定が一致しません')
     if (HOME/KEY).read_text().strip()!=req['source']['key']:raise RuntimeError('旧親の署名公開鍵が一致しません')
     if req['source']['key']==req['dest']['key'] or req['source']['ssid']==req['dest']['ssid']:raise RuntimeError('異なる親機・APを指定してください')
-    for name in (*CONFIG,*QUEUES):safe(HOME/name)
+    for name in (*CONFIG,*QUEUES,*RECORD_DIRS):safe(HOME/name)
     wifi=active_wifi()
     if wifi['ssid']!=req['source']['ssid']:raise RuntimeError('現在のWi-Fiが旧親APではありません')
     return wifi
 
 
-def backup(tx):
+def mounted(path):
+    resolved=str(path.resolve())
+    if path.is_mount():return True
+    for line in Path('/proc/self/mountinfo').read_text().splitlines():
+        fields=line.split()
+        if len(fields)>4:
+            where=re.sub(r'\\([0-7]{3})',lambda m:chr(int(m.group(1),8)),fields[4])
+            if where==resolved:return True
+    return False
+
+
+def record_file(directory,name):
+    if directory in ('send_logs','outbox','sent'):
+        return name.startswith('T1_') and name.endswith('.csv')
+    if directory=='nacked':
+        return name.startswith('T1_') and name.endswith(('.csv','.csv.nack.jsonl'))
+    if directory=='logs':
+        return name.startswith('log_') and name.endswith('.csv')
+    if directory=='images':
+        return name.startswith('result_') and name.endswith(('.jpg','.jpeg','.png'))
+    if directory=='raw_images':
+        return name.startswith('raw_') and name.endswith(('.jpg','.jpeg','.png'))
+    if directory=='received_logs':
+        return name.startswith(('T1_','log_','received_')) and name.endswith(('.csv','.jsonl'))
+    return False
+
+
+def verify_discard_source():
+    """Fail closed on unknown files, symlinks, directories or mount points."""
+    for rel in (*QUEUES,*RECORD_DIRS):
+        path=HOME/rel
+        if not path.exists():continue
+        if path.is_symlink() or mounted(path):raise RuntimeError('別の保存場所が含まれています: '+rel)
+        if rel in RECORD_DIRS or rel in ('send_logs','outbox'):
+            if not path.is_dir():raise RuntimeError('記録の保存場所が不正です: '+rel)
+            for item in path.iterdir():
+                if (not stat.S_ISREG(item.lstat().st_mode) or mounted(item)
+                        or not record_file(rel,item.name)):
+                    raise RuntimeError('標準外の記録ファイルがあるため削除移管を中止します: '+rel+'/'+item.name)
+        elif not stat.S_ISREG(path.lstat().st_mode):
+            raise RuntimeError('記録台帳の保存場所が不正です: '+rel)
+
+
+def archived_entries(tx):
+    """Only the standard file types and directory layout may be erased."""
+    files={}
+    exact_files={Path('old/queue')/rel for rel in QUEUES if rel not in ('send_logs','outbox')}
+    exact_dirs={Path('old/queue/send_logs'),Path('old/queue/outbox'),
+                *(Path('old/records')/rel for rel in RECORD_DIRS)}
+    exact_dirs.update(p for name in exact_files for p in name.parents if p!=Path('.'))
+    for folder in (tx/'old/queue',tx/'old/records'):
+        if folder.is_symlink() or (folder.exists() and mounted(folder)):
+            raise RuntimeError('退避記録の保存場所が不正です')
+        if not folder.exists():continue
+        for path in folder.rglob('*'):
+            rel=path.relative_to(tx)
+            if path.is_symlink() or mounted(path):raise RuntimeError('退避記録の保存場所が不正です')
+            if path.is_dir():
+                if rel not in exact_dirs:raise RuntimeError('標準外の退避フォルダです: '+str(rel))
+            elif path.is_file():
+                if rel not in exact_files and (rel.parent not in exact_dirs or not record_file(rel.parent.name,rel.name)):
+                    raise RuntimeError('標準外の退避ファイルです: '+str(rel))
+                files[str(rel)]=path
+            else:
+                raise RuntimeError('退避記録に通常でないファイルがあります')
+    return files
+
+
+def capture_discard_manifest(tx):
+    files={}
+    for rel,path in archived_entries(tx).items():
+        info=path.stat()
+        files[rel]=[info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns]
+    pending_file=tx/'pending.json'
+    info=pending_file.stat()
+    files['pending.json']=[info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns]
+    write(tx/'discard-files.json',files)
+
+
+def remove_discard_manifest(tx):
+    expected=read(tx/'discard-files.json')
+    allowed=archived_entries(tx)
+    pending_file=tx/'pending.json'
+    if pending_file.exists():
+        if pending_file.is_symlink() or not pending_file.is_file():raise RuntimeError('旧記録の一覧が不正です')
+        allowed['pending.json']=pending_file
+    for rel,path in allowed.items():
+        info=path.stat()
+        if expected.get(rel)!=[info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns]:
+            raise RuntimeError('確認済みの旧記録と内容が変わりました: '+rel)
+    for path in allowed.values():
+        path.unlink()
+        fsync_dir(path.parent)
+    for base in (tx/'old/queue',tx/'old/records'):
+        if base.exists():
+            for folder in sorted((x for x in base.rglob('*') if x.is_dir()),key=lambda x:len(x.parts),reverse=True):
+                folder.rmdir()
+            base.rmdir()
+            fsync_dir(base.parent)
+
+
+def backup(tx,policy='keep'):
+    if policy=='discard':verify_discard_source()
     old=tx/'old';old.mkdir(exist_ok=True);files={}
     for rel in CONFIG:
         p=safe(HOME/rel)
         if p.exists():
             q=old/'config'/rel;q.parent.mkdir(parents=True,exist_ok=True);atomic(q,p.read_bytes(),p.stat().st_mode&0o777);files[rel]=p.stat().st_mode&0o777
         else:files[rel]=None
-    drop=Path(DROP);exists=drop.exists()
+    drop=Path(DROP);drop_exists=drop.exists()
     if drop.is_symlink():raise RuntimeError('移管設定のリンクは扱えません')
-    if exists:atomic(old/'dropin',drop.read_bytes())
+    if drop_exists:atomic(old/'dropin',drop.read_bytes())
     moves={rel:(HOME/rel).exists() for rel in QUEUES}
-    write(tx/'original.json',{'config':files,'dropin':exists,'moves':moves})
-    for rel,exists in moves.items():
-        if exists:
-            p=HOME/rel;target=old/'queue'/rel;target.parent.mkdir(parents=True,exist_ok=True)
-            fsync_dir(target.parent);fsync_dir(target.parent.parent);fsync_dir(old);fsync_dir(tx);os.rename(p,target);fsync_dir(p.parent);fsync_dir(target.parent)
-    for name in ('send_logs','outbox'):(HOME/name).mkdir(exist_ok=True)
+    record_moves={rel:(HOME/rel).exists() for rel in RECORD_DIRS} if policy=='discard' else {}
+    for rel,exists in record_moves.items():
+        if exists and not (HOME/rel).is_dir():raise RuntimeError('記録フォルダが通常のディレクトリではありません: '+rel)
+    write(tx/'original.json',{'config':files,'dropin':drop_exists,'moves':moves,'record_moves':record_moves})
+    for group,paths in (('queue',moves),('records',record_moves)):
+        for rel,exists in paths.items():
+            if exists:
+                p=HOME/rel;target=old/group/rel;target.parent.mkdir(parents=True,exist_ok=True)
+                fsync_dir(target.parent);fsync_dir(target.parent.parent);fsync_dir(old);fsync_dir(tx)
+                os.rename(p,target);fsync_dir(p.parent);fsync_dir(target.parent)
+    for name in ('send_logs','outbox',*record_moves):(HOME/name).mkdir(exist_ok=True)
+
 
 
 def pending(tx,req):
@@ -226,9 +337,10 @@ def restore(tx,state,req,boot=False):
     if not errors and manifest.exists():
         meta=read(manifest)
         parked_root=tx/('new-failed-'+str(time.time_ns()))
-        for rel,existed in meta['moves'].items():
+        moves=[(group,rel,existed) for group,paths in (('queue',meta['moves']),('records',meta.get('record_moves',{}))) for rel,existed in paths.items()]
+        for group,rel,existed in moves:
             try:
-                p=HOME/rel;original=old/'queue'/rel
+                p=HOME/rel;original=old/group/rel
                 if existed and not original.exists() and not p.exists():raise RuntimeError('元データが見つかりません: '+rel)
                 if original.exists() or not existed:
                     if p.exists():
@@ -267,15 +379,17 @@ def restore(tx,state,req,boot=False):
 
 def run_transaction(tx):
     req=read(tx/'request.json');check_id(req['id']);lock=ROOT/'lock'
+    policy=req.get('data_policy','keep')
+    if policy not in POLICIES or (policy=='discard' and req.get('discard_confirmed') is not True):raise RuntimeError('旧記録の扱いが未確認です')
     updates=HOME/'.presence-update-backups';updates.mkdir(mode=0o700,exist_ok=True)
     with lock.open('a') as f, (updates/'.safe-update.lock').open('a') as update_lock:
         fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
         fcntl.flock(update_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         active=active_read()
-        if active and active['phase'] not in TERMINAL:raise RuntimeError('別の移管が未完了です')
+        if active and (active['phase'] not in TERMINAL or active.get('discard_status')=='pending'):raise RuntimeError('別の移管または旧記録の削除が未完了です')
         if (tx/'abort').exists():
             scrub_request(tx,req);return
-        initial={'id':req['id'],'child':req['child'],'source':req['source']['name'],'dest':req['dest']['name'],'source_key_hash':hash_key(req['source']['key']),'dest_key_hash':hash_key(req['dest']['key'])}
+        initial={'id':req['id'],'child':req['child'],'source':req['source']['name'],'dest':req['dest']['name'],'source_key_hash':hash_key(req['source']['key']),'dest_key_hash':hash_key(req['dest']['key']),'data_policy':policy}
         try:wifi=preflight(req);install_guard()
         except Exception:
             set_phase(tx,initial,'rolledback',preflight_failed=True);scrub_request(tx,req);raise
@@ -283,10 +397,12 @@ def run_transaction(tx):
         try:
             system('stop',*UNITS)
             if any(prop(u,'ActiveState') not in ('inactive','failed') for u in UNITS):raise RuntimeError('全サービス停止未確認')
-            backup(tx);count,held=pending(tx,req)
+            backup(tx,policy);count,held=pending(tx,req)
+            if policy=='discard':capture_discard_manifest(tx)
             state=set_phase(tx,state,'prepared',pending_count=count,held_count=held)
             receipt=wait_file(tx,'proceed.json',180)
-            if receipt['id']!=req['id'] or receipt['count']!=count:raise RuntimeError('旧親受領照合が不一致')
+            if receipt['id']!=req['id'] or receipt['count']!=count or receipt.get('data_policy','keep')!=policy:raise RuntimeError('旧親記録処理の照合が不一致')
+            if policy=='discard' and receipt.get('discarded_count')!=count:raise RuntimeError('削除対象の記録数が不一致')
             state=set_phase(tx,state,'switching',old_receipt=receipt)
             cfg=read(HOME/'send_target_config.json');cfg['host']=req['dest']['gw'];atomic(HOME/'send_target_config.json',json.dumps(cfg,ensure_ascii=False).encode(),(HOME/'send_target_config.json').stat().st_mode&0o777)
             atomic(HOME/KEY,(req['dest']['key']+'\n').encode(),0o644)
@@ -306,7 +422,7 @@ def run_transaction(tx):
             sudo('nmcli','connection','modify','uuid',req['wifi_uuid'],'connection.autoconnect','yes','connection.autoconnect-priority','999')
             # Disable only the old connection, keep its configuration intact. Until the durable commit rollback remains possible.
             sudo('nmcli','connection','modify','uuid',wifi['uuid'],'connection.autoconnect','no')
-            state=set_phase(tx,state,'committed')
+            state=set_phase(tx,state,'committed',discard_status='pending' if policy=='discard' else 'not_requested')
             scrub_request(tx,req)
             try:
                 system('start',*UNITS)
@@ -318,6 +434,38 @@ def run_transaction(tx):
                 for sig in (signal.SIGHUP,signal.SIGTERM,signal.SIGINT):signal.signal(sig,signal.SIG_IGN)
                 restore(tx,state,req)
             raise
+
+
+def current_services_ready(req,state):
+    try:
+        return (all(prop(u,'ActiveState')=='active' for u in UNITS)
+                and active_wifi()['uuid']==req['wifi_uuid']
+                and hash_key((HOME/KEY).read_text())==state['dest_key_hash'])
+    except (OSError,RuntimeError,ValueError,subprocess.SubprocessError):
+        return False
+
+
+def discard_old(tx,confirmation):
+    """Delete only the archived generation explicitly selected for removal."""
+    with (ROOT/'lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        state=active_read()
+        req=read(tx/'request.json')
+        if (not state or state['id']!=tx.name or state['phase']!='committed'
+                or state.get('data_policy')!='discard' or req.get('discard_confirmed') is not True
+                or confirmation.get('id')!=tx.name
+                or confirmation.get('dest_key_hash')!=state['dest_key_hash']):
+            raise RuntimeError('確定済みの削除依頼と一致しません')
+        if state.get('discard_status')=='done':
+            return dict(state,current_id=state['id'])
+        if not current_services_ready(req,state):
+            raise RuntimeError('新親での稼働を確認できないため旧記録を保留します')
+        state=set_phase(tx,state,'committed',discard_status='pending',services_active=True)
+        old=tx/'old'
+        if tx.is_symlink() or old.is_symlink():raise RuntimeError('退避先がリンクです')
+        remove_discard_manifest(tx)
+        state=set_phase(tx,state,'committed',discard_status='done')
+        return dict(state,current_id=state['id'])
 
 
 def recover():
@@ -335,8 +483,15 @@ def main():
     tx=ROOT/check_id(sys.argv[2])
     if op=='run':run_transaction(tx);return
     if op=='status':
-        a=active_read();state=a if a and a['id']==tx.name else read(tx/'status.json');print(json.dumps(dict(state,current_id=(a or {}).get('id'))));return
+        a=active_read();state=a if a and a['id']==tx.name else read(tx/'status.json')
+        if a and a['id']==tx.name and state['phase']=='committed':
+            if current_services_ready(read(tx/'request.json'),state):
+                state=dict(state,services_active=True)
+            elif 'services_active' in state:
+                state=dict(state,services_active=False)
+        print(json.dumps(dict(state,current_id=(a or {}).get('id'))));return
     if op=='pending':print((tx/'pending.json').read_text());return
+    if op=='discard-old':print(json.dumps(discard_old(tx,json.load(sys.stdin))));return
     if op in ('proceed','confirm','abort'):
         filename=op+'.json' if op!='abort' else op
         if op=='abort':atomic(tx/filename,b'abort')
