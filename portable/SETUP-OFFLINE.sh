@@ -28,7 +28,7 @@ done
 if ss -H -ltn 'sport = :8090 or sport = :1883' | grep -q .; then
     echo '既存サービスのポートと競合します。導入前に中止しました。'; exit 1
 fi
-echo 'Raspberry Pi OSに必要なソフトとPresence LoggerをUSBから導入します。'
+echo 'Bookworm / Trixieを自動判別し、必要なソフトとPresence LoggerをUSBから導入します。'
 echo '既存ソフトとの競合がある場合は変更前に中止します。'
 sudo /usr/bin/python3 "$package/install.py" prepare-os "$package"
 # A new login process acquires the docker group immediately.

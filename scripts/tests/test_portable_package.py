@@ -49,3 +49,125 @@ def test_portable_camera_starts_only_detector_no_build(tmp_path,fake_bin):
     import os
     p=run_bash('source desktop/presence-tools/connect-factory-wifi.sh; HUB_MODE=0; detector_start',env=dict(os.environ,PRESENCE_REPO=str(repo)))
     calls=fake_bin.log.read_text().splitlines(); assert calls==['start presence-detector',f'compose --project-directory {repo} -f {repo}/docker-compose.yml up -d --no-build --pull never --no-deps detector']
+
+
+@pytest.mark.parametrize('codename', ['bookworm', 'trixie'])
+def test_detects_supported_arm64_os(codename):
+    assert module.detect_os(f'ID=debian\nVERSION_CODENAME="{codename}"\n', 'arm64') == codename
+    assert module.detect_os(f'VERSION_CODENAME={codename}\n', 'arm64') == codename
+
+
+@pytest.mark.parametrize('release,architecture', [
+    ('VERSION_CODENAME=bullseye\n', 'arm64'),
+    ('VERSION_CODENAME=bookworm\n', 'armhf'),
+    ('ID=debian\n', 'arm64'),
+])
+def test_rejects_unsupported_os(release, architecture):
+    with pytest.raises(ValueError):
+        module.detect_os(release, architecture)
+
+
+def make_apt_archive(directory, version, *, label=True):
+    directory.mkdir(parents=True)
+    stanzas = []
+    for name in module.OS_PACKAGES[version]:
+        package = directory/(name + '_1_arm64.deb')
+        package.write_bytes((version + name).encode())
+        pkg_version = '2.26.1' if name == 'docker-compose' else '1'
+        stanzas.append(f'Package: {name}\nVersion: {pkg_version}\nArchitecture: arm64\n'
+                       f'Filename: ./{package.name}\nSHA256: {module.digest(package)}\n')
+    (directory/'Packages').write_text('\n'.join(stanzas))
+    if label:
+        module.write_json(directory/'OS-RELEASE.json', {'codename': version, 'architecture': 'arm64'})
+
+
+def dual_package(tmp_path):
+    package = tmp_path/'package'
+    for version in module.OS_PACKAGES:
+        make_apt_archive(package/'apt'/version, version)
+    files = {str(p.relative_to(package)): module.digest(p) for p in package.rglob('*') if p.is_file()}
+    module.write_json(package/'manifest.json', {'format': 1, 'architecture': 'arm64',
+                     'roles': ['hub'], 'images': [], 'offline_os': True,
+                     'os_versions': ['bookworm', 'trixie'], 'files': files})
+    return package
+
+
+def test_old_trixie_archive_is_compatible(tmp_path):
+    legacy = {'offline_os': True}
+    make_apt_archive(tmp_path/'apt', 'trixie', label=False)
+    assert module.package_archive(tmp_path, legacy, 'trixie') == tmp_path/'apt'
+    with pytest.raises(ValueError, match='bookworm'):
+        module.package_archive(tmp_path, legacy, 'bookworm')
+
+
+def test_separate_os_archives_and_recreation(tmp_path):
+    source = tmp_path/'source'
+    make_apt_archive(source/'.kit/portable-os-deps/bookworm/apt', 'bookworm')
+    make_apt_archive(source/'.kit/offline/apt', 'trixie', label=False)
+    stage = tmp_path/'stage'
+    stage.mkdir()
+    module.copy_os_dependencies(source, stage)
+    for version in module.OS_PACKAGES:
+        assert module.verify_apt_archive(stage/'apt'/version, version) == len(module.OS_PACKAGES[version])
+    with pytest.raises(ValueError):
+        module.verify_apt_archive(stage/'apt/bookworm', 'trixie')
+
+
+@pytest.mark.parametrize('version,docker_ready', [('bookworm',False),('trixie',False),('bookworm',True)])
+def test_prepare_uses_only_detected_archive(tmp_path, monkeypatch, version, docker_ready):
+    import subprocess
+    package = dual_package(tmp_path)
+    monkeypatch.setattr(module, 'current_os', lambda: version)
+    monkeypatch.setattr(module.os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(module.shutil, 'which', lambda _: '/usr/bin/docker' if docker_ready else None)
+    monkeypatch.delenv('SUDO_USER', raising=False)
+    calls = []
+    def run(args, **kwargs):
+        if args[:2] == ['systemctl', 'cat']:
+            return subprocess.CompletedProcess(args,1,stdout='',stderr='')
+        if args[0] == 'apt-get':
+            calls.append(args)
+            source = Path(next(a.split('=',1)[1] for a in args if a.startswith('Dir::Etc::sourcelist=')))
+            assert (source.parent/'repository').resolve() == package/'apt'/version
+        return subprocess.CompletedProcess(args,0,stdout='',stderr='')
+    monkeypatch.setattr(module.subprocess, 'run', run)
+    module.prepare_os(package, check_only=True)
+    assert len(calls) == 2
+    plan = calls[1]
+    assert '--no-remove' in plan and '--no-upgrade' in plan and '-s' in plan
+    packages = plan[plan.index('install')+1:]
+    assert packages == list(module.COMMON_OS_PACKAGES if docker_ready else module.OS_PACKAGES[version])
+
+
+@pytest.mark.parametrize('failure', ['compose', 'info', 'service'])
+def test_existing_docker_is_preserved(monkeypatch, failure):
+    import subprocess
+    monkeypatch.setattr(module.shutil, 'which', lambda _: None if failure == 'service' else '/usr/bin/docker')
+    def run(args, **kwargs):
+        if args[:2] == ['systemctl', 'cat']:
+            return subprocess.CompletedProcess(args, 0)
+        return subprocess.CompletedProcess(args, int(args[1] == failure))
+    monkeypatch.setattr(module.subprocess, 'run', run)
+    with pytest.raises(RuntimeError, match='中止'):
+        module.existing_docker_ready(None)
+
+def test_verify_rejects_wrong_other_os_archive(tmp_path):
+    package = dual_package(tmp_path)
+    label = package/'apt/bookworm/OS-RELEASE.json'
+    module.write_json(label, {'codename': 'trixie', 'architecture': 'arm64'})
+    manifest = module.read_json(package/'manifest.json')
+    manifest['files']['apt/bookworm/OS-RELEASE.json'] = module.digest(label)
+    module.write_json(package/'manifest.json', manifest)
+    with pytest.raises(ValueError, match='OS識別情報'):
+        module.verify(package)
+
+
+def test_socket_activated_docker_is_not_started(monkeypatch):
+    import subprocess
+    monkeypatch.setattr(module.shutil, 'which', lambda _: '/usr/bin/docker')
+    def run(args, **kwargs):
+        assert args != ['docker', 'info']
+        return subprocess.CompletedProcess(args, int(args[-1] == 'docker.service'))
+    monkeypatch.setattr(module.subprocess, 'run', run)
+    with pytest.raises(RuntimeError, match='停止中'):
+        module.existing_docker_ready(None)

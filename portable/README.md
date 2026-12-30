@@ -4,9 +4,9 @@
 
 ## Raspberry Pi OSだけの新機体へオフライン導入
 
-対象は Raspberry Pi OS Desktop 64bit (Trixie / Debian 13) です。英語のままでも日本語設定済みでも構いません。OSの言語設定は変更せず、デスクトップの実際の保存先を使用します。現在の親子管理は `pi` アカウント（`/home/pi`）を使用するため、別のアカウントで既存アプリを使っている場合は、既存アカウントを変更せずに `pi` を別途用意してください。
+対象は Raspberry Pi OS Desktop 64bit の Bookworm（Debian 12）とTrixie（Debian 13）です。同じUSBパッケージからOSを自動判別し、該当版の依存部品を選択します。英語のままでも日本語設定済みでも構いません。OSの言語設定は変更せず、デスクトップの実際の保存先を使用します。現在の親子管理は `pi` アカウント（`/home/pi`）を使用するため、別のアカウントで既存アプリを使っている場合は、既存アカウントを変更せずに `pi` を別途用意してください。
 
-1. USB またはコピー先のフォルダで **「Presence Logger オフライン導入」**（オフライン導入.desktop）をダブルクリックします。`SETUP-OFFLINE.sh` のダブルクリックで実行を選択しても同じ導入処理が開きます。ファイルマネージャーから実行可否を聞かれたら「実行」または「端末で実行」を選んでください。環境によってパッケージの場所がアイコンに伝わらない場合は、表示されるフォルダ選択画面でUSB上のパッケージを選びます。ターミナルからは `bash SETUP-OFFLINE.sh` でも起動できます。Docker、Compose、Python関連の必要ソフトを同梱部品から導入して、アプリとDockerイメージを新規配置します。インターネットへの接続は不要です。
+1. USB またはコピー先のフォルダで **「Presence Logger オフライン導入」**（オフライン導入.desktop）をダブルクリックします。`SETUP-OFFLINE.sh` のダブルクリックで実行を選択しても同じ導入処理が開きます。ファイルマネージャーから実行可否を聞かれたら「実行」または「端末で実行」を選んでください。環境によってパッケージの場所がアイコンに伝わらない場合は、表示されるフォルダ選択画面でUSB上のパッケージを選びます。ターミナルからは `bash SETUP-OFFLINE.sh` でも起動できます。Docker、Compose、Python関連の必要ソフトをOS別の同梱部品から導入して、アプリとDockerイメージを新規配置します。BookwormではDocker公式のEngine・Composeプラグイン、TrixieではDebianのDocker・Composeを使用します。インターネットへの接続は不要です。
 
 2. `~/projects/presence-logger/site.env` と `~/projects/presence-logger/.kit/secrets.env` に、2台目専用の名前・工場IP・AP名・STA番号、工場Wi-FiとOracleの接続情報を入力します。通常の固定テーブルは `ORACLE_TABLE`、子機が追加で指定できるテーブルは `ORACLE_RECORD_TABLES`（カンマ区切り）です。
 
@@ -14,7 +14,7 @@
 
 4. 工場Wi-Fiに接続して実Oracleへの到達・書き込みと子機の時刻同期・ACKを確認します。
 
-既存アプリの削除、既存パッケージの入れ替え、既存配置の上書きは行わず、競合が見つかれば停止します。`prepare-os --check-only` でインストールせずに依存関係を確認できます。2台目が先にDocker等を用意している場合は、`python3 install.py install . --destination ~/projects/presence-logger --role hub` から始められます。OS版・アーキテクチャが異なる機体には対応した別の部品一式が必要です。
+既存アプリの削除、既存パッケージの入れ替え、既存配置の上書きは行わず、競合が見つかれば停止します。`prepare-os --check-only` でインストールせずに依存関係を確認できます。2台目が先にDocker等を用意している場合は、`python3 install.py install . --destination ~/projects/presence-logger --role hub` から始められます。BookwormとTrixie以外、または32bit OSの場合は導入を停止します。OSの更新状況や既存ソフトの組み合わせによって依存関係が解決できない場合も、既存のソフトを保護して停止します。
 
 ## モジュールの通信
 
@@ -23,7 +23,7 @@
 - bridge からOracle JDBCへの内部通信は HTTP `/merge_batch` および `/merge`。Oracleの既存テーブルを変更しません。
 - 本パッケージのモジュール構成は `modules.json`、利用可能なイメージと役割は `manifest.json` で確認できます。カメライメージが入っていないパッケージでは hub-camera を選択できません。
 
-配置済みの機体からパッケージを再作成するには `python3 scripts/portable-package.py pack --include-os-deps --output <新しいフォルダ>` を使用します。パッケージには固定のソース一覧と検証済みイメージのみを収録し、稼働設定、秘密、署名鍵、子機台帳、データベース、記録や写真は含めません。
+配置済みの機体からパッケージを再作成するには `python3 scripts/portable-package.py pack --include-os-deps --output <新しいフォルダ>` を使用します。OS用部品を含める場合はBookworm・Trixieの両方の依存部品が必要です。Bookworm用部品が手元にないオンラインの準備機では、`python3 scripts/portable-package.py fetch-bookworm --output .kit/portable-os-deps/bookworm/apt` で公式署名付きリポジトリから取得できます。導入先はUSBだけで作業でき、導入後も両版の部品を再配布用に保持します。パッケージには固定のソース一覧、検証済みイメージ、選択したオフライン部品を収録し、稼働設定、秘密、署名鍵、子機台帳、データベース、記録や写真は含めません。
 
 ## 子機を別の親機へ移す・引き取る
 
