@@ -26,4 +26,4 @@ MQTTへの送信前に専用SQLite台帳（Docker volume `people-counter-data`�
 
 `python3 scripts/portable-package.py pack --include-os-deps --include-people-counter --output <新しいフォルダ>` でBookworm/Trixie対応オフライン配布物へ人数計測イメージを同梱できます。既存パッケージへの導入では同じ親機構成を維持します。GUIはRaspberry Pi OS DesktopのPython Tkinterを利用します。
 
-GUIを使用できない場合は `config/people-counter.json.example` を `.kit/people-counter.json` へコピーし、同じ設定を編集して、`docker compose --profile people-counter up -d --no-deps --no-build --pull never people-counter` で開始します。`docker compose --profile people-counter stop people-counter` で停止します。既存の人数計測用Docker volumeは保持してください。
+GUIを使用できない場合は `config/people-counter.json.example` を `.kit/people-counter.json` へコピーし、同じ設定を編集して、`sudo docker compose --profile people-counter up -d --no-deps --no-build --pull never people-counter` で開始します。`sudo docker compose --profile people-counter stop people-counter` で停止します。既存の人数計測用Docker volumeは保持してください。

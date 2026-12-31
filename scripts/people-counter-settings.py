@@ -19,7 +19,7 @@ EXAMPLE = REPO / "config/people-counter.json.example"
 IMAGE = "presence-logger-people-counter:latest"
 CONTAINER = "presence-people-counter"
 CAMERA = "/dev/video0"
-COMPOSE = ["docker", "compose", "--project-directory", str(REPO), "-f", str(REPO / "docker-compose.yml"),
+COMPOSE = ["sudo", "-n", "docker", "compose", "--project-directory", str(REPO), "-f", str(REPO / "docker-compose.yml"),
            "--profile", "people-counter"]
 PREVIEW = '''import base64, cv2
 from services.detector.src.camera import Camera
