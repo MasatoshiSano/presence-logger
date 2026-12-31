@@ -45,7 +45,9 @@ class PersonDetector:
             backend=backend, score_threshold=score_threshold, target_category=target_category
         )
 
-    def detect(self, frame_bgr: np.ndarray) -> DetectionResult:
+    def detect(
+        self, frame_bgr: np.ndarray, *, roi: tuple[float, float, float, float] | None = None
+    ) -> DetectionResult:
         import time
         t0 = time.monotonic()
         # MediaPipe expects RGB; conversion is done lazily here to keep the interface simple.
@@ -56,10 +58,20 @@ class PersonDetector:
         top_score = 0.0
         count = 0
         for det in getattr(result, "detections", []):
-            for cat in getattr(det, "categories", []):
-                if cat.category_name == self._target and cat.score > top_score:
-                    top_score = cat.score
-                    count += 1
+            if roi is not None:
+                box = det.bounding_box
+                height, width = frame_bgr.shape[:2]
+                x = (box.origin_x + box.width / 2) / width
+                y = (box.origin_y + box.height / 2) / height
+                left, top, right, bottom = roi
+                if not (left <= x <= right and top <= y <= bottom):
+                    continue
+            # Count each detection once, independently of its order or score.
+            score = max((cat.score for cat in det.categories
+                         if cat.category_name == self._target), default=0.0)
+            top_score = max(top_score, score)
+            if score >= self._threshold:
+                count += 1
         return DetectionResult(
             has_person=top_score >= self._threshold,
             top_score=top_score,

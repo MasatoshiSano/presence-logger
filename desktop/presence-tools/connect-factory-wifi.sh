@@ -28,6 +28,10 @@ finish(){ [[ "$HOLD" == 1 ]] && { echo; read -rp 'Enterキーで閉じる... ' _
 
 detector_start() {
     [ "${HUB_MODE:-0}" = "1" ] && { say "■ ハブ構成のため検知(detector)は起動しません"; return 0; }
+    if [ "$(docker container inspect --format '{{.State.Running}}' presence-people-counter 2>/dev/null || true)" = true ]; then
+        say "■ 人数計測がカメラを使用中のため既存検知は起動しません"
+        return 0
+    fi
     say "    検知を開始します（detector 起動中...）"
     if docker start presence-detector >/dev/null 2>&1; then return 0; fi
     local repo="${PRESENCE_REPO:-/home/pi/projects/presence-logger}"

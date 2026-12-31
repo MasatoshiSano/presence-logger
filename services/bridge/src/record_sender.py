@@ -16,7 +16,7 @@ from services.bridge.src.circuit_breaker import CircuitBreaker
 from services.bridge.src.network_watcher import NetworkWatcher
 from services.bridge.src.oracle_client import MergeResult, merge_succeeded
 from services.bridge.src.profile_resolver import ProfileResolver
-from services.bridge.src.record import requested_table, record_tables, table_profile, target_key
+from services.bridge.src.record import expected_record_target, requested_table, record_tables, table_profile, target_key
 from services.bridge.src.record_inbox import RecordInboxEvent, RecordInboxRepository
 from services.bridge.src.retry import BackoffPolicy, next_retry_at
 
@@ -184,6 +184,9 @@ class RecordSender:
         """
         existing = self._d.record_inbox.get(rec.event_id)
         requested = requested_table(rec.raw_payload)
+        expected = expected_record_target(rec.raw_payload)
+        if expected is not None and not self._d.pin_destinations:
+            return
         rejected = False
         if self._d.pin_destinations:
             current = self._d.network.cached_ssid
@@ -195,12 +198,18 @@ class RecordSender:
                 chosen = requested or profile["oracle"].get("table_name")
                 rejected = requested is not None and requested not in record_tables(profile)
                 resolved = target_key(selected, dict(profile, oracle=dict(profile["oracle"], table_name=chosen)))
+                if expected is not None and expected != resolved:
+                    _log.warning("record_expected_target_mismatch", extra={"event": "record_expected_target_mismatch",
+                                                                            "event_id": rec.event_id})
+                    return  # No ACK/NAK: producer retains the original record until its destination returns.
                 denied = f"{selected}:disallowed:{requested}"
                 rec.target_profile = denied if rejected else resolved
                 # Existing terminal dispositions survive allowlist edits.
                 if existing is not None and existing.status in ("sent", "failed"):
                     if existing.target_profile == resolved or (existing.last_error == "table_not_allowed" and existing.target_profile == denied):
                         rec.target_profile = existing.target_profile
+            elif expected is not None:
+                return  # No profile has been established for this explicitly pinned record.
             elif existing is not None:
                 rec.target_profile = existing.target_profile
             else:
@@ -255,6 +264,7 @@ class RecordSender:
             and stored.sta_no3 == incoming.sta_no3
             and stored.t1_status == incoming.t1_status
             and requested_table(stored.raw_payload) == requested_table(incoming.raw_payload)
+            and expected_record_target(stored.raw_payload) == expected_record_target(incoming.raw_payload)
         )
 
     def eligible(self, rec: RecordInboxEvent) -> bool:

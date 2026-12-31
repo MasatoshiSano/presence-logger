@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=親機カメラ人数計測
+Comment=USBカメラの計測範囲と送信間隔を設定して開始・停止します
+Exec=/usr/bin/python3 __REPO_DIR__/scripts/people-counter-settings.py
+Icon=camera-web
+Terminal=false
+Categories=Utility;

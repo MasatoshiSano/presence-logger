@@ -131,6 +131,8 @@ class DeliveryStore:
                     # must inspect the committed schema after acquiring this lock.
                     c.execute("BEGIN IMMEDIATE")
                     self._ensure_schema(c)
+                    c.execute("CREATE INDEX IF NOT EXISTS delivery_pending_due ON delivery "
+                              "(destination,last_attempt_at,mk_date,event_id) WHERE status='pending'")
                     c.execute("COMMIT")
                 break
             except sqlite3.OperationalError as exc:
@@ -216,6 +218,27 @@ class DeliveryStore:
                 """,
                 (self.destination, rec["event_id"], rec["mk_date"], json.dumps(rec), now),
             )
+
+    def enqueue(self, rec: dict) -> bool:
+        """Persist a newly captured record before MQTT is available. First capture wins."""
+        with self._conn() as c:
+            result = c.execute(
+                "INSERT INTO delivery (destination,event_id,mk_date,payload,status) "
+                "VALUES (?,?,?,?,'pending') ON CONFLICT(destination,event_id) DO NOTHING",
+                (self.destination, rec["event_id"], rec["mk_date"], json.dumps(rec)),
+            )
+            return result.rowcount == 1
+
+    def pending_records(self, *, now: float, resend_after: float, limit: int = 20) -> list[dict]:
+        """Read due records without changing their original payload or attempt state."""
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT payload FROM delivery WHERE destination=? AND status='pending' "
+                "AND (last_attempt_at IS NULL OR last_attempt_at<=?) "
+                "ORDER BY last_attempt_at,mk_date,event_id LIMIT ?",
+                (self.destination, now - resend_after, limit),
+            ).fetchall()
+        return [json.loads(row["payload"]) for row in rows]
 
     def touch_pending(self, event_id: str, now: float) -> None:
         with self._conn() as c:
@@ -421,7 +444,11 @@ class AckSession:
 
     def _publish_and_wait(self, rec: dict) -> SendOutcome:
         wire = dict(rec, ack_mode="device") if self._target_device is not None else rec
-        topic = self._base_topic + "/table" if "table_name" in rec else self._base_topic
+        # Old bridges do not subscribe to this topic, so they cannot ignore the pin.
+        if "expected_target" in rec:
+            topic = self._base_topic + "/table/pinned"
+        else:
+            topic = self._base_topic + "/table" if "table_name" in rec else self._base_topic
         info = self._client.publish(topic, json.dumps(wire), 2)
         if getattr(info, "rc", 0) != 0:
             return SendOutcome.PENDING

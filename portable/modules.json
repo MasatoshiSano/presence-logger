@@ -3,10 +3,11 @@
   "architecture": "arm64",
   "modules": {
     "broker": {"service": "mosquitto", "image": "eclipse-mosquitto:2", "protocol": "MQTT", "scope": "internal_or_child_ap"},
-    "collector": {"service": "bridge", "image": "presence-logger-bridge:latest", "inputs": ["presence/record", "presence/record/table", "presence/time/request", "presence/time/confirm", "presence/event"], "outputs": ["presence/record/ack/<device_id>", "presence/record/nack/<device_id>", "presence/event/ack"], "state": "/var/lib/presence-logger"},
+    "collector": {"service": "bridge", "image": "presence-logger-bridge:latest", "inputs": ["presence/record", "presence/record/table", "presence/record/table/pinned", "presence/time/request", "presence/time/confirm", "presence/event"], "outputs": ["presence/record/ack/<device_id>", "presence/record/nack/<device_id>", "presence/event/ack"], "state": "/var/lib/presence-logger"},
     "oracle_writer": {"service": "oracle-jdbc", "image": "presence-logger-oracle-jdbc:latest", "protocol": "HTTP internal /merge_batch and /merge", "destination": "configured allowed Oracle table per record"},
     "child_manager": {"service": "desktop and fleet deployment", "protocol": "SSH with host-key verification and durable child handoff", "state": "fleet/children.conf and individual child settings"},
-    "usb_camera": {"service": "detector", "image": "presence-logger-detector:latest", "optional": true, "output": "presence/event", "ack": "presence/event/ack", "activation": "factory network connection only", "hardware": "/dev/video0 and compatible model"}
+    "usb_camera": {"service": "detector", "image": "presence-logger-detector:latest", "optional": true, "output": "presence/event", "ack": "presence/event/ack", "activation": "factory network connection only", "hardware": "/dev/video0 and compatible model"},
+    "people_counter": {"service": "people-counter", "image": "presence-logger-people-counter:latest", "optional": true, "output": "presence/record/table/pinned", "ack": "presence/record/ack/<device_id>", "activation": "parent desktop settings", "state": "people-counter-data (durable delivery queue)", "hardware": "USB camera /dev/video0", "measurement": "periodic number of people inside selected ROI"}
   },
   "roles": {
     "hub": ["broker", "collector", "oracle_writer", "child_manager"],

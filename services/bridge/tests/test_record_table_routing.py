@@ -89,3 +89,43 @@ def test_batch_never_mixes_tables_and_terminal_acks_survive_allowlist_change(tmp
     assert deps.mqtt.acks[-1]["event_id"]=="a1"
     assert deps.mqtt.nacks[-1]["event_id"]=="denied"
     assert len(calls)==2
+
+
+def test_producer_pin_never_writes_queued_record_to_changed_database(tmp_path):
+    from services.bridge.src.record import target_key, table_profile
+    sender, deps = setup(tmp_path)
+    profile = deps.resolver.get("site")
+    profile["oracle"]["host"] = "original-db"
+    target = target_key("site", table_profile(profile, "ALT"))
+    row = event("count", "ALT")
+    data = json.loads(row.raw_payload)
+    data["expected_target"] = target
+    row.raw_payload = json.dumps(data)
+    assert parse_record_payload(row.raw_payload.encode()).event_id == "count"
+    profile["oracle"]["host"] = "changed-db"
+    sender.receive(row)
+    sender.run_once(now=NOW)
+    assert deps.record_inbox.get("count") is None
+    assert not deps.oracle.calls and not deps.mqtt.acks and not deps.mqtt.nacks
+    profile["oracle"]["host"] = "original-db"
+    sender.receive(row)
+    sender.run_once(now=NOW)
+    assert len(deps.oracle.calls) == 1
+    assert deps.oracle.calls[0]["profile"]["oracle"]["host"] == "original-db"
+    assert deps.mqtt.acks[-1]["event_id"] == "count"
+
+
+def test_producer_pin_rejects_invalid_or_implicit_table():
+    for table, pin in (("ALT", "bad"), (None, "site:" + "a"*64)):
+        data=json.loads(event("count", table).raw_payload)
+        data["expected_target"]=pin
+        with pytest.raises(ValueError):
+            parse_record_payload(json.dumps(data).encode())
+
+
+def test_pinned_record_requires_distinct_topic():
+    from services.bridge.src.record import record_topic_suffix
+    data=json.loads(event('count','ALT').raw_payload)
+    assert record_topic_suffix(json.dumps(data)) == '/table'
+    data['expected_target']='site:' + 'a'*64
+    assert record_topic_suffix(json.dumps(data)) == '/table/pinned'

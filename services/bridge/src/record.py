@@ -19,6 +19,8 @@ REQUIRED_RECORD_KEYS = (
 _MK_DATE_RE = re.compile(r"^\d{14}$")  # YYYYMMDDhhmmss
 
 
+PINNED_TABLE_SUFFIX = "/table/pinned"
+
 TABLE_NAME = re.compile(r"[A-Z][A-Z0-9_$#]{0,63}\Z")
 
 
@@ -29,6 +31,23 @@ def requested_table(raw: str | bytes) -> str | None:
     if not isinstance(value, str) or not TABLE_NAME.fullmatch(value):
         raise ValueError("invalid table_name")
     return value
+
+
+def expected_record_target(raw: str | bytes) -> str | None:
+    """Optional producer-side pin, allowing a queued record to refuse a changed Oracle destination."""
+    value = json.loads(raw).get("expected_target")
+    if value is None:
+        return None
+    if (not isinstance(value, str) or len(value) > 512 or
+            not re.fullmatch(r".+:[0-9a-f]{64}", value)):
+        raise ValueError("invalid expected_target")
+    return value
+
+
+def record_topic_suffix(raw: str | bytes) -> str:
+    if expected_record_target(raw) is not None:
+        return PINNED_TABLE_SUFFIX
+    return "/table" if requested_table(raw) is not None else ""
 
 
 def record_tables(profile: dict) -> list[str]:
@@ -70,6 +89,8 @@ def parse_record_payload(raw: bytes) -> RecordPayload:
     if not isinstance(data, dict):
         raise ValueError("JSON payload must be an object")
     requested_table(raw)
+    if expected_record_target(raw) is not None and requested_table(raw) is None:
+        raise ValueError("expected_target requires table_name")
     missing = [k for k in REQUIRED_RECORD_KEYS if k not in data]
     if missing:
         raise ValueError(f"payload missing required keys: {missing}")

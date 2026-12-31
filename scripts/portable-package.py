@@ -103,7 +103,7 @@ def current_os():
                      subprocess.check_output(['dpkg','--print-architecture'],text=True).strip())
 
 
-def verify_apt_archive(path, codename, *, checked_hashes=None):
+def verify_apt_archive(path, codename, *, checked_hashes=None, require_people_gui=False):
     """Validate each .deb against its package index and target OS before copying."""
     index = path / 'Packages'
     expected = {}
@@ -124,6 +124,8 @@ def verify_apt_archive(path, codename, *, checked_hashes=None):
         raise ValueError('apt パッケージのファイル一覧が一致しません')
     if not set(OS_PACKAGES[codename]) <= versions.keys():
         raise ValueError(f'{codename} 用必須パッケージが不足しています')
+    if require_people_gui and 'python3-tk' not in versions:
+        raise ValueError(f'{codename} 用人数計測画面のGUI依存部品が不足しています')
     if codename == 'trixie' and int(versions['docker-compose'].split(':')[-1].split('.')[0]) < 2:
         raise ValueError('Trixie 用 Docker Compose v2 が必要です')
     if codename == 'bookworm' and 'docker.io' in versions:
@@ -146,7 +148,10 @@ def verify_apt_archive(path, codename, *, checked_hashes=None):
     return len(expected)
 
 
-def source_archive(source, codename):
+def source_archive(source, codename, *, require_people_gui=False):
+    optional = source / ".kit/portable-people-deps" / codename / "apt"
+    if require_people_gui and optional.is_dir():
+        return optional
     path = source / '.kit/portable-os-deps' / codename / 'apt'
     if path.is_dir() or codename != 'trixie':
         return path
@@ -155,12 +160,12 @@ def source_archive(source, codename):
     return legacy if legacy.is_dir() else source / '.kit/offline/apt'
 
 
-def copy_os_dependencies(source, stage):
+def copy_os_dependencies(source, stage, *, require_people_gui=False):
     for codename in OS_PACKAGES:
-        archive = source_archive(source, codename)
+        archive = source_archive(source, codename, require_people_gui=require_people_gui)
         if not archive.is_dir():
             raise ValueError(f'{codename} 用オフライン部品がありません: {archive}')
-        count = verify_apt_archive(archive, codename)
+        count = verify_apt_archive(archive, codename, require_people_gui=require_people_gui)
         dest = stage / 'apt' / codename
         dest.mkdir(parents=True)
         for path in archive.iterdir():
@@ -168,7 +173,7 @@ def copy_os_dependencies(source, stage):
                 shutil.copy2(path, dest / path.name)
         write_json(dest/'OS-RELEASE.json', {'codename': codename, 'architecture': 'arm64',
                                            'requested': OS_PACKAGES[codename]})
-        verify_apt_archive(dest, codename)
+        verify_apt_archive(dest, codename, require_people_gui=require_people_gui)
         print(f'{codename} 用オフライン部品 {count} 個を同梱しました', flush=True)
 
 
@@ -249,7 +254,7 @@ def fetch_bookworm(output):
                    '-o', 'Acquire::Languages=none', '-o', 'APT::Architecture=arm64',
                    '-o', 'APT::Install-Recommends=false', '-o', 'Debug::NoLocking=1', '-o', 'Acquire::Retries=3']
         subprocess.run(['apt-get', *options, 'update'], env=env, check=True)
-        subprocess.run(['apt-get', *options, '--download-only', '-y', 'install', *OS_PACKAGES['bookworm']],
+        subprocess.run(['apt-get', *options, '--download-only', '-y', 'install', *OS_PACKAGES['bookworm'], 'python3-tk'],
                        env=env, check=True)
         repo = work/'repo'
         for deb in sorted((work/'cache/archives').glob('*.deb')):
@@ -301,6 +306,8 @@ def prepare_os(package, *, check_only=False):
     print(f'OS自動判別: {codename} (ARM64)。対応するオフライン部品を使用します。', flush=True)
     # Do not replace a running Docker installation.
     packages = list(OS_PACKAGES[codename])
+    if manifest.get("people_counter_gui"):
+        packages.append("python3-tk")
     user = os.environ.get('SUDO_USER')
     if not check_only and (not user or user=='root'):
         raise ValueError('一般ユーザーのターミナルから sudo で実行してください')
@@ -339,19 +346,29 @@ def prepare_os(package, *, check_only=False):
     print('OS用部品の導入完了。ログアウトして再ログインした後、install を実行してください。')
 
 
-def pack(source, output, include_camera, include_os=False):
+def pack(source, output, include_camera, include_os=False, *, include_people_counter=False):
     source = source.resolve()
     output = output.resolve()
     if output.exists():
         raise FileExistsError(f'出力先が既に存在します: {output}')
     modules = read_json(source / 'portable/modules.json')
     role = 'hub-camera' if include_camera else 'hub'
-    names = modules['roles'][role]
+    names = list(modules['roles'][role])
+    if include_people_counter:
+        names.append('people_counter')
     images = [inspect_image(modules['modules'][name]['image']) for name in names if 'image' in modules['modules'][name]]
     verify_bridge_source(source, modules['modules']['collector']['image'])
     docker('run','--rm','--pull','never','--network','none','--entrypoint','sh',modules['modules']['oracle_writer']['image'],'-c','grep -aq /merge_batch /app/Main.class')
     if include_camera:
         docker('run','--rm','--pull','never','--network','none','--entrypoint','python',modules['modules']['usb_camera']['image'],'-c',"from services.detector.src.inference import PersonDetector; PersonDetector.from_model_path(model_path='/opt/models/efficientdet_lite0.tflite', score_threshold=.5, target_category='person')")
+    if include_people_counter:
+        image = modules['modules']['people_counter']['image']
+        expected = {p.name: digest(p) for p in (source/'services/detector/src').glob('*.py')}
+        code = 'import hashlib,json,pathlib; p=pathlib.Path("/app/services/detector/src"); print(json.dumps({x.name:hashlib.sha256(x.read_bytes()).hexdigest() for x in p.glob("*.py")}))'
+        if json.loads(docker('run','--rm','--pull','never','--network','none','--entrypoint','python',image,'-c',code,capture=True)) != expected:
+            raise ValueError('人数計測イメージと現在のソースが一致しません')
+        docker('run','--rm','--pull','never','--network','none','--entrypoint','python',image,'-c',
+               "import cryptography; from services.detector.src.inference import PersonDetector; PersonDetector.from_model_path(model_path='/opt/models/efficientdet_lite0.tflite', score_threshold=.5, target_category='person')")
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.presence-package-', dir=output.parent) as temp:
         stage = Path(temp) / 'package'
@@ -364,11 +381,11 @@ def pack(source, output, include_camera, include_os=False):
         shutil.copy2(source / 'portable/オフライン導入.desktop', stage / 'オフライン導入.desktop')
         (stage / 'オフライン導入.desktop').chmod(0o755)
         shutil.copy2(source / 'portable/modules.json', stage / 'modules.json')
-        if include_os:copy_os_dependencies(source,stage)
+        if include_os:copy_os_dependencies(source,stage,require_people_gui=include_people_counter)
         print('Docker イメージを保存しています', flush=True)
         docker('image', 'save', '-o', str(stage / 'images.tar'), *[im['tag'] for im in images])
         hashes = {str(p.relative_to(stage)): digest(p) for p in stage.rglob('*') if p.is_file()}
-        write_json(stage / 'manifest.json', {'format': 1, 'architecture': 'arm64', 'roles': ['hub', 'hub-camera'] if include_camera else ['hub'], 'images': images, 'offline_os': include_os, 'os_versions': list(OS_PACKAGES) if include_os else [], 'files': hashes})
+        write_json(stage / 'manifest.json', {'format': 1, 'architecture': 'arm64', 'roles': ['hub', 'hub-camera'] if include_camera else ['hub'], 'images': images, 'offline_os': include_os, 'people_counter_gui': include_os and include_people_counter, 'os_versions': list(OS_PACKAGES) if include_os else [], 'files': hashes})
         verify(stage)
         os.replace(stage, output)
     print(f'パッケージ完成: {output}', flush=True)
@@ -395,7 +412,8 @@ def verify(package):
         prefix = str(archive.relative_to(package)) + '/'
         hashes = {name[len(prefix):]: value for name,value in manifest['files'].items()
                   if name.startswith(prefix)}
-        verify_apt_archive(archive, codename, checked_hashes=hashes)
+        verify_apt_archive(archive, codename, checked_hashes=hashes,
+                           require_people_gui=manifest.get("people_counter_gui", False))
     return manifest
 
 
@@ -455,13 +473,13 @@ def install(package, destination, role):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='action', required=True)
-    p = sub.add_parser('pack');p.add_argument('--output', type=Path, required=True);p.add_argument('--include-camera', action='store_true');p.add_argument('--include-os-deps', action='store_true')
+    p = sub.add_parser('pack');p.add_argument('--output', type=Path, required=True);p.add_argument('--include-camera', action='store_true');p.add_argument('--include-os-deps', action='store_true');p.add_argument('--include-people-counter', action='store_true')
     p = sub.add_parser('fetch-bookworm');p.add_argument('--output',type=Path,required=True)
     p = sub.add_parser('prepare-os');p.add_argument('package',type=Path);p.add_argument('--check-only',action='store_true')
     p = sub.add_parser('verify');p.add_argument('package',type=Path)
     p = sub.add_parser('install');p.add_argument('package',type=Path);p.add_argument('--destination',type=Path,required=True);p.add_argument('--role',choices=['hub','hub-camera'],default='hub')
     args=parser.parse_args()
-    if args.action=='pack':pack(ROOT,args.output,args.include_camera,args.include_os_deps)
+    if args.action=='pack':pack(ROOT,args.output,args.include_camera,args.include_os_deps,include_people_counter=args.include_people_counter)
     elif args.action=='fetch-bookworm':fetch_bookworm(args.output)
     elif args.action=='prepare-os':prepare_os(args.package,check_only=args.check_only)
     elif args.action=='verify':

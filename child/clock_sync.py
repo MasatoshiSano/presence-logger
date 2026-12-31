@@ -20,11 +20,13 @@ TARGET_CONFIG = Path("/home/pi/send_target_config.json")
 MAX_OFFSET_SECONDS = 3.0
 
 
-def record_clock_token(now=None):
+def record_clock_token(now=None, *, device_id=None):
     """Proof captured with the original event; never retroactively certify CSV rows."""
     try:
         marker = json.loads(MARKER.read_text())
         if marker.get("signed_hub") is not True or marker["boot_id"] != BOOT_ID.read_text().strip():
+            return None
+        if device_id is not None and marker.get("device_id") != device_id:
             return None
         now = time.time() if now is None else now
         elapsed = time.monotonic() - marker["monotonic"]
@@ -120,6 +122,7 @@ def synchronize(host, port, device, set_system_time, username="", password="", t
         token = received[verified_topic]["clock_token"]
         marker = {
             "boot_id": BOOT_ID.read_text().strip(),
+            "device_id": device,
             "signed_hub": True,
             "clock_token": token,
             "host": host,

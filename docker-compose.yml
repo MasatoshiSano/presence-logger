@@ -42,6 +42,47 @@ services:
       retries: 3
       start_period: 30s
 
+  people-counter:
+    image: presence-logger-people-counter:latest
+    build: ./services/detector
+    container_name: presence-people-counter
+    profiles: ["people-counter"]
+    restart: unless-stopped
+    command: ["python", "-m", "services.detector.src.people_counter"]
+    depends_on: [mosquitto, bridge]
+    networks: [presence-net]
+    devices:
+      - "/dev/video0:/dev/video0"
+    volumes:
+      - type: bind
+        source: ./.kit/people-counter.json
+        target: /etc/presence-logger/people-counter.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - ./child:/opt/presence-child:ro
+      - ./services/bridge/src/record.py:/app/services/bridge/src/record.py:ro
+      - /etc/hostname:/etc/host_hostname:ro
+      - type: bind
+        source: /var/lib/presence-logger/presence-hub-public.key
+        target: /run/presence-hub-public.key
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /etc/presence-logger/profiles.yaml
+        target: /run/people-oracle-profiles.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+      - people-counter-data:/var/lib/presence-people-counter
+    environment:
+      MQTT_HOST: mosquitto
+      PYTHONPATH: /app:/opt/presence-child
+      PRESENCE_CLOCK_MARKER: /var/lib/presence-people-counter/clock.json
+      PRESENCE_HUB_PUBLIC_KEY: /run/presence-hub-public.key
+      TZ: Asia/Tokyo
+
   oracle-jdbc:
     build:
       context: ./services/oracle-jdbc
@@ -99,3 +140,6 @@ services:
 networks:
   presence-net:
     driver: bridge
+
+volumes:
+  people-counter-data:

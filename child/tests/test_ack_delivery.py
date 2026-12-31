@@ -496,3 +496,12 @@ def test_device_ack_signature_and_topic_are_required(tmp_path, monkeypatch):
     assert store.get('one').status=='pending'
     notify(topic,authority.sign_message(topic,result))
     assert store.get('one').status=='acked'
+
+
+def test_pinned_record_uses_topic_unknown_to_legacy_bridge(tmp_path, monkeypatch):
+    store, client, transport = session(tmp_path, ack=False)
+    topics = []
+    monkeypatch.setattr(client, 'publish', lambda topic, payload, qos: (topics.append(topic), SimpleNamespace(rc=0))[1])
+    record = dict(REC, table_name='MOCK_COUNTS', expected_target='site:' + 'a'*64)
+    assert transport.send(record) == SendOutcome.PENDING
+    assert topics == ['presence/record/table/pinned']

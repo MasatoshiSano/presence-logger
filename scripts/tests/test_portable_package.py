@@ -48,7 +48,7 @@ def test_portable_camera_starts_only_detector_no_build(tmp_path,fake_bin):
     fake_bin('docker','printf "%s\\n" "$*" >> "$FAKE_LOG"; [ "$1" != start ]')
     import os
     p=run_bash('source desktop/presence-tools/connect-factory-wifi.sh; HUB_MODE=0; detector_start',env=dict(os.environ,PRESENCE_REPO=str(repo)))
-    calls=fake_bin.log.read_text().splitlines(); assert calls==['start presence-detector',f'compose --project-directory {repo} -f {repo}/docker-compose.yml up -d --no-build --pull never --no-deps detector']
+    calls=fake_bin.log.read_text().splitlines(); assert calls==['container inspect --format {{.State.Running}} presence-people-counter','start presence-detector',f'compose --project-directory {repo} -f {repo}/docker-compose.yml up -d --no-build --pull never --no-deps detector']
 
 
 @pytest.mark.parametrize('codename', ['bookworm', 'trixie'])
@@ -171,3 +171,28 @@ def test_socket_activated_docker_is_not_started(monkeypatch):
     monkeypatch.setattr(module.subprocess, 'run', run)
     with pytest.raises(RuntimeError, match='停止中'):
         module.existing_docker_ready(None)
+
+
+def test_existing_detector_respects_people_counter_camera_use(fake_bin):
+    fake_bin('docker', 'printf "%s\\n" "$*" >> "$FAKE_LOG"; [ "$1" != container ] || echo true')
+    run_bash('source desktop/presence-tools/connect-factory-wifi.sh; HUB_MODE=0; detector_start')
+    assert fake_bin.log.read_text().splitlines() == ['container inspect --format {{.State.Running}} presence-people-counter']
+
+
+def test_people_counter_gui_dependency_required_only_for_optional_module(tmp_path):
+    package = dual_package(tmp_path)
+    manifest = module.verify(package)
+    manifest['people_counter_gui'] = True
+    module.write_json(package/'manifest.json', manifest)
+    with pytest.raises(ValueError, match='GUI依存部品'):
+        module.verify(package)
+    for version in ('bookworm','trixie'):
+        directory = package/'apt'/version
+        deb = directory/'python3-tk_1_arm64.deb'
+        deb.write_bytes(b'tk')
+        with (directory/'Packages').open('a') as out:
+            out.write(f'\nPackage: python3-tk\nVersion: 1\nArchitecture: arm64\nFilename: ./{deb.name}\nSHA256: {module.digest(deb)}\n')
+        for f in (deb,directory/'Packages'):
+            manifest['files'][str(f.relative_to(package))]=module.digest(f)
+    module.write_json(package/'manifest.json', manifest)
+    assert module.verify(package)['people_counter_gui'] is True

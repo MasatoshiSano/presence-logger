@@ -29,7 +29,7 @@ from services.bridge.src.oracle_jdbc_client import (
     execute_merge_via_jdbc,
 )
 from services.bridge.src.profile_resolver import ProfileResolver
-from services.bridge.src.record import parse_record_payload, requested_table
+from services.bridge.src.record import PINNED_TABLE_SUFFIX, parse_record_payload, record_topic_suffix
 from services.bridge.src.record_inbox import RecordInboxEvent, RecordInboxRepository
 from services.bridge.src.record_sender import RecordSender, RecordSenderDeps, notification_topic
 from services.bridge.src.retry import BackoffPolicy
@@ -283,7 +283,7 @@ def main() -> int:    # pragma: no cover
         raw_text = payload.decode("utf-8", errors="replace")
         try:
             rec = parse_record_payload(payload)
-            if (requested_table(payload) is not None) != (topic == record_topic + "/table"):
+            if topic != record_topic + record_topic_suffix(payload):
                 raise ValueError("table-specific record must use table topic")
         except ValueError as e:
             mqtt_file.write("record", "", raw_text)
@@ -395,6 +395,7 @@ def main() -> int:    # pragma: no cover
     mqtt.subscribe_text(hb_prefix + "#", _on_heartbeat)
     mqtt.subscribe_text(record_topic, _on_record)
     mqtt.subscribe_text(record_topic + "/table", _on_record)
+    mqtt.subscribe_text(record_topic + PINNED_TABLE_SUFFIX, _on_record)
 
     running = True
 
