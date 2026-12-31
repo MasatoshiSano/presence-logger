@@ -196,3 +196,150 @@ def test_people_counter_gui_dependency_required_only_for_optional_module(tmp_pat
             manifest['files'][str(f.relative_to(package))]=module.digest(f)
     module.write_json(package/'manifest.json', manifest)
     assert module.verify(package)['people_counter_gui'] is True
+
+
+def fake_people_addon(tmp_path):
+    import shutil
+    p = tmp_path/'addon';p.mkdir()
+    repo = tmp_path/'hub';repo.mkdir()
+    core = {}
+    for name in module.ADDON_CORE_FILES:
+        dest=repo/name; dest.parent.mkdir(parents=True,exist_ok=True)
+        shutil.copy2(REPO_ROOT/name,dest)
+        core[name]=module.digest(dest)
+    for name in module.ADDON_MODULE_FILES:
+        dest=p/'module'/name;dest.parent.mkdir(parents=True,exist_ok=True)
+        shutil.copy2(REPO_ROOT/name,dest)
+    for version in module.OS_PACKAGES:
+        archive=p/'apt'/version
+        make_apt_archive(archive,version)
+        deb=archive/'python3-tk_1_arm64.deb';deb.write_bytes(b'tk')
+        with (archive/'Packages').open('a') as out:
+            out.write(f'\nPackage: python3-tk\nVersion: 1\nArchitecture: arm64\nFilename: ./{deb.name}\nSHA256: {module.digest(deb)}\n')
+    tool=tmp_path/'desktop/presence-tools/connect-factory-wifi.sh';tool.parent.mkdir(parents=True)
+    shutil.copy2(repo/'desktop/presence-tools/connect-factory-wifi.sh',tool)
+    (p/'images.tar').write_bytes(b'fake image archive')
+    files={str(f.relative_to(p)):module.digest(f) for f in p.rglob('*') if f.is_file()}
+    manifest={'format':1,'kind':module.ADDON_KIND,'architecture':'arm64','roles':[module.ADDON_KIND],
+              'images':[{'tag':module.ADDON_IMAGE,'id':'sha256:'+'a'*64,'architecture':'arm64'}],
+              'core':core,'offline_os':True,'people_counter_gui':True,'os_versions':list(module.OS_PACKAGES),'files':files}
+    module.write_json(p/'manifest.json',manifest)
+    return p,repo,manifest
+
+
+def mock_addon_docker(monkeypatch, manifest, repo, *, installed=False, wrong_bridge=False, wrong_project=False, stopped_image=None):
+    import subprocess
+    state={'installed':installed,'calls':[]}
+    expected={Path(name).name:sha for name,sha in manifest['core'].items() if name.startswith('services/bridge/src/')}
+    def docker(*args,capture=False):
+        state['calls'].append(args)
+        if args[:2]==('container','inspect') and args[-1]=='presence-bridge':
+            return json.dumps({'com.docker.compose.project':'other' if wrong_project else 'presence-logger','com.docker.compose.project.working_dir':str(repo)})
+        if args[:2]==('container','ls'):
+            return 'presence-people-counter\n' if stopped_image else ''
+        if args[:2]==('container','inspect') and args[-1]=='presence-people-counter':
+            return 'false '+stopped_image
+        if args[:2]==('image','ls'):
+            return (module.ADDON_IMAGE+'\n') if state['installed'] else ''
+        if args[:2]==('exec','presence-bridge'):
+            return json.dumps({} if wrong_bridge else expected)
+        if args[:2]==('image','load'):
+            state['installed']=True
+            return ''
+        raise AssertionError(args)
+    def subprocess_run(args,**kwargs):
+        if args[:3]==['docker','container','inspect']:
+            return subprocess.CompletedProcess(args,1,stdout='',stderr='')
+        if args[:3]==['docker','image','inspect']:
+            return subprocess.CompletedProcess(args,0 if state['installed'] else 1,
+                                               stdout=manifest['images'][0]['id']+'\n' if state['installed'] else '',stderr='')
+        if args[0]=='desktop-file-validate':return subprocess.CompletedProcess(args,0)
+        raise AssertionError(args)
+    monkeypatch.setattr(module,'current_os',lambda:'trixie')
+    monkeypatch.setattr(module,'docker',docker)
+    monkeypatch.setattr(module,'inspect_image',lambda tag:manifest['images'][0])
+    monkeypatch.setattr(module.subprocess,'run',subprocess_run)
+    return state
+
+
+def test_people_addon_install_and_reinstall_preserves_parent(tmp_path,monkeypatch):
+    p,repo,manifest=fake_people_addon(tmp_path);desktop=tmp_path/'desktop'
+    kept={repo/'site.env':b'existing-site',repo/'.kit/secrets.env':b'existing-secret',
+          repo/'.kit/people-counter.json':b'old camera settings',repo/'data/records.db':b'unsent rows',
+          repo/'fleet/children.conf':b'existing children'}
+    for f,data in kept.items():f.parent.mkdir(parents=True,exist_ok=True);f.write_bytes(data)
+    state=mock_addon_docker(monkeypatch,manifest,repo)
+    module.install_people_addon(p,repo,desktop=desktop)
+    module.install_people_addon(p,repo,desktop=desktop)
+    assert sum(call[:2]==('image','load') for call in state['calls'])==1
+    for f,data in kept.items():assert f.read_bytes()==data
+    assert (desktop/module.ADDON_LAUNCHER).is_file()
+    assert str(repo) in (desktop/module.ADDON_LAUNCHER).read_text()
+    for version in module.OS_PACKAGES:
+        assert module.verify_apt_archive(repo/'.kit/portable-people-gui'/version/'apt',version,gui_only=True)
+    assert all((repo/name).is_file() for name in module.ADDON_MODULE_FILES)
+
+
+def test_people_addon_old_parent_rejected_without_modification(tmp_path,monkeypatch):
+    p,repo,manifest=fake_people_addon(tmp_path);desktop=tmp_path/'desktop'
+    state=mock_addon_docker(monkeypatch,manifest,repo,wrong_bridge=True)
+    with pytest.raises(ValueError,match='稼働中のBridge'):
+        module.install_people_addon(p,repo,desktop=desktop)
+    assert not (desktop/module.ADDON_LAUNCHER).exists()
+    assert not state['installed']
+    (repo/'docker-compose.yml').write_text('old parent')
+    with pytest.raises(ValueError,match='基盤ファイル不一致'):
+        module.install_people_addon(p,repo,desktop=desktop)
+    assert (repo/'docker-compose.yml').read_text()=='old parent'
+
+
+def test_people_addon_refuses_existing_custom_module(tmp_path,monkeypatch):
+    p,repo,manifest=fake_people_addon(tmp_path);desktop=tmp_path/'desktop'
+    state=mock_addon_docker(monkeypatch,manifest,repo)
+    f=repo/module.ADDON_MODULE_FILES[0];f.parent.mkdir(parents=True,exist_ok=True);f.write_text('custom')
+    with pytest.raises(ValueError,match='既存モジュール'):
+        module.install_people_addon(p,repo,desktop=desktop)
+    assert f.read_text()=='custom'
+    assert not state['installed']
+
+
+def test_people_addon_prepares_only_tkinter(tmp_path,monkeypatch):
+    import subprocess
+    p,repo,manifest=fake_people_addon(tmp_path)
+    monkeypatch.setattr(module,'current_os',lambda:'bookworm')
+    monkeypatch.setattr(module.os,'geteuid',lambda:0)
+    monkeypatch.setattr(module,'existing_docker_ready',lambda user:True)
+    calls=[]
+    def run(args,**kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args,0,stdout='',stderr='')
+    monkeypatch.setattr(module.subprocess,'run',run)
+    module.prepare_os(p,check_only=True)
+    assert len(calls)==2 and calls[-1][calls[-1].index('install')+1:]==['python3-tk']
+    assert '--no-upgrade' in calls[-1]
+
+
+@pytest.mark.parametrize('condition', ['other-project','old-desktop','old-stopped-image'])
+def test_people_addon_refuses_wrong_runtime_or_desktop(tmp_path,monkeypatch,condition):
+    p,repo,manifest=fake_people_addon(tmp_path);desktop=tmp_path/'desktop'
+    state=mock_addon_docker(monkeypatch,manifest,repo,wrong_project=condition=='other-project',
+                           stopped_image='sha256:'+'b'*64 if condition=='old-stopped-image' else None)
+    if condition=='old-desktop':
+        (desktop/'presence-tools/connect-factory-wifi.sh').write_text('old tool')
+    with pytest.raises(ValueError):
+        module.install_people_addon(p,repo,desktop=desktop)
+    assert not state['installed']
+    assert not (desktop/module.ADDON_LAUNCHER).exists()
+
+
+def test_people_gui_cached_archive_rejects_unrecognized_file(tmp_path):
+    import shutil
+    package,repo,manifest=fake_people_addon(tmp_path)
+    for version in module.OS_PACKAGES:
+        target=repo/'.kit/portable-people-gui'/version/'apt'
+        shutil.copytree(package/'apt'/version,target)
+    (repo/'.kit/portable-people-gui/bookworm/apt/private.txt').write_text('private data')
+    stage=tmp_path/'stage';stage.mkdir()
+    with pytest.raises(ValueError,match='想定外'):
+        module.copy_gui_dependencies(repo,stage)
+    assert not list(stage.rglob('private.txt'))

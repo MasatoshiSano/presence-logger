@@ -103,7 +103,7 @@ def current_os():
                      subprocess.check_output(['dpkg','--print-architecture'],text=True).strip())
 
 
-def verify_apt_archive(path, codename, *, checked_hashes=None, require_people_gui=False):
+def verify_apt_archive(path, codename, *, checked_hashes=None, require_people_gui=False, gui_only=False):
     """Validate each .deb against its package index and target OS before copying."""
     index = path / 'Packages'
     expected = {}
@@ -122,11 +122,11 @@ def verify_apt_archive(path, codename, *, checked_hashes=None, require_people_gu
     actual = {p.name for p in path.glob('*.deb')}
     if not expected or actual != set(expected):
         raise ValueError('apt パッケージのファイル一覧が一致しません')
-    if not set(OS_PACKAGES[codename]) <= versions.keys():
+    if not gui_only and not set(OS_PACKAGES[codename]) <= versions.keys():
         raise ValueError(f'{codename} 用必須パッケージが不足しています')
-    if require_people_gui and 'python3-tk' not in versions:
+    if (require_people_gui or gui_only) and 'python3-tk' not in versions:
         raise ValueError(f'{codename} 用人数計測画面のGUI依存部品が不足しています')
-    if codename == 'trixie' and int(versions['docker-compose'].split(':')[-1].split('.')[0]) < 2:
+    if not gui_only and codename == 'trixie' and int(versions['docker-compose'].split(':')[-1].split('.')[0]) < 2:
         raise ValueError('Trixie 用 Docker Compose v2 が必要です')
     if codename == 'bookworm' and 'docker.io' in versions:
         raise ValueError('Bookworm 用 Docker Engine と混在しています')
@@ -312,7 +312,12 @@ def prepare_os(package, *, check_only=False):
     if not check_only and (not user or user=='root'):
         raise ValueError('一般ユーザーのターミナルから sudo で実行してください')
     docker_ready = existing_docker_ready(user)
-    if docker_ready:
+    addon = manifest.get("kind") == "people-counter-addon"
+    if addon:
+        if not docker_ready:
+            raise RuntimeError('人数計測追加には稼働中の親機が必要です')
+        packages = ["python3-tk"]
+    elif docker_ready:
         packages = [p for p in packages if p not in DOCKER_PACKAGES[codename]]
     with tempfile.TemporaryDirectory(prefix='presence-offline-apt-') as tmp:
         work = Path(tmp)
@@ -339,11 +344,23 @@ def prepare_os(package, *, check_only=False):
             print('オフライン導入の依存関係を確認しました。OSは変更していません')
             return
         subprocess.run([*args,'-y','--no-remove','--no-upgrade','install',*packages],env=env,check=True)
+    if addon:
+        print('人数計測画面の依存部品を導入しました。既存Dockerはそのまま利用します')
+        return
     if not docker_ready:
         subprocess.run(['systemctl','enable','--now','docker'],check=True)
     subprocess.run(['docker','compose','version'],check=True)
     subprocess.run(['usermod','-aG','docker',user],check=True)
     print('OS用部品の導入完了。ログアウトして再ログインした後、install を実行してください。')
+
+
+def verify_people_image(source, image):
+    expected = {p.name: digest(p) for p in (source/'services/detector/src').glob('*.py')}
+    code = 'import hashlib,json,pathlib; p=pathlib.Path("/app/services/detector/src"); print(json.dumps({x.name:hashlib.sha256(x.read_bytes()).hexdigest() for x in p.glob("*.py")}))'
+    if json.loads(docker('run','--rm','--pull','never','--network','none','--entrypoint','python',image,'-c',code,capture=True)) != expected:
+        raise ValueError('人数計測イメージと現在のソースが一致しません')
+    docker('run','--rm','--pull','never','--network','none','--entrypoint','python',image,'-c',
+           "import cryptography; from services.detector.src.inference import PersonDetector; PersonDetector.from_model_path(model_path='/opt/models/efficientdet_lite0.tflite', score_threshold=.5, target_category='person')")
 
 
 def pack(source, output, include_camera, include_os=False, *, include_people_counter=False):
@@ -362,13 +379,7 @@ def pack(source, output, include_camera, include_os=False, *, include_people_cou
     if include_camera:
         docker('run','--rm','--pull','never','--network','none','--entrypoint','python',modules['modules']['usb_camera']['image'],'-c',"from services.detector.src.inference import PersonDetector; PersonDetector.from_model_path(model_path='/opt/models/efficientdet_lite0.tflite', score_threshold=.5, target_category='person')")
     if include_people_counter:
-        image = modules['modules']['people_counter']['image']
-        expected = {p.name: digest(p) for p in (source/'services/detector/src').glob('*.py')}
-        code = 'import hashlib,json,pathlib; p=pathlib.Path("/app/services/detector/src"); print(json.dumps({x.name:hashlib.sha256(x.read_bytes()).hexdigest() for x in p.glob("*.py")}))'
-        if json.loads(docker('run','--rm','--pull','never','--network','none','--entrypoint','python',image,'-c',code,capture=True)) != expected:
-            raise ValueError('人数計測イメージと現在のソースが一致しません')
-        docker('run','--rm','--pull','never','--network','none','--entrypoint','python',image,'-c',
-               "import cryptography; from services.detector.src.inference import PersonDetector; PersonDetector.from_model_path(model_path='/opt/models/efficientdet_lite0.tflite', score_threshold=.5, target_category='person')")
+        verify_people_image(source, modules['modules']['people_counter']['image'])
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.presence-package-', dir=output.parent) as temp:
         stage = Path(temp) / 'package'
@@ -413,8 +424,217 @@ def verify(package):
         hashes = {name[len(prefix):]: value for name,value in manifest['files'].items()
                   if name.startswith(prefix)}
         verify_apt_archive(archive, codename, checked_hashes=hashes,
-                           require_people_gui=manifest.get("people_counter_gui", False))
+                           require_people_gui=manifest.get("people_counter_gui", False),
+                           gui_only=manifest.get("kind") == "people-counter-addon")
     return manifest
+
+
+ADDON_KIND = "people-counter-addon"
+ADDON_IMAGE = "presence-logger-people-counter:latest"
+ADDON_LAUNCHER = "親機カメラ人数計測.desktop"
+ADDON_CORE_FILES = (
+    "docker-compose.yml", "child/ack_delivery.py", "child/clock_sync.py", "child/hub_identity.py",
+    "desktop/presence-tools/connect-factory-wifi.sh",
+    "services/bridge/src/main.py", "services/bridge/src/record.py", "services/bridge/src/record_sender.py",
+)
+ADDON_MODULE_FILES = (
+    "config/people-counter.json.example", "scripts/people-counter-settings.py",
+    "services/detector/src/people_config.py", "services/detector/src/people_counter.py",
+    "desktop/launchers/" + ADDON_LAUNCHER,
+)
+
+
+def copy_gui_dependencies(source, stage):
+    """Resolve only Tkinter's offline dependency closure using the validated local archive."""
+    for version in OS_PACKAGES:
+        dest = stage/'apt'/version
+        cached = source/'.kit/portable-people-gui'/version/'apt'
+        if cached.is_dir():
+            verify_apt_archive(cached,version,gui_only=True)
+            dest.mkdir(parents=True)
+            for item in cached.iterdir():
+                if (item.is_symlink() or not item.is_file() or
+                        (item.suffix != '.deb' and item.name not in ('Packages','Packages.gz','OS-RELEASE.json','PACKAGES.lock'))):
+                    raise ValueError(f'GUI再配布部品に想定外のファイルがあります: {item.name}')
+                shutil.copy2(item,dest/item.name)
+            continue
+        archive = source_archive(source,version,require_people_gui=True)
+        verify_apt_archive(archive,version,require_people_gui=True)
+        with tempfile.TemporaryDirectory(prefix='people-gui-apt-') as temp:
+            work=Path(temp)
+            (work/'lists/partial').mkdir(parents=True)
+            (work/'cache/partial').mkdir(parents=True)
+            (work/'status').touch()
+            (work/'preferences').touch()
+            (work/'sources.list').write_text(f'deb [trusted=yes] {archive.as_uri()} ./\n')
+            args=['apt-get','-o',f'Dir::Etc::sourcelist={work/"sources.list"}', '-o','Dir::Etc::sourceparts=-',
+                  '-o',f'Dir::State::lists={work/"lists"}', '-o',f'Dir::State::status={work/"status"}',
+                  '-o',f'Dir::Cache={work/"cache"}', '-o',f'Dir::Cache::archives={work/"cache"}', '-o',f'Dir::Etc::preferences={work/"preferences"}',
+                  '-o','Dir::Etc::preferencesparts=-','-o','APT::Architecture=arm64','-o','Acquire::Languages=none',
+                  '-o','APT::Install-Recommends=false','-o','Debug::NoLocking=1','-o','APT::Sandbox::User=root']
+            env=dict(os.environ,LC_ALL='C',LANG='C')
+            subprocess.run([*args,'update'],env=env,check=True,capture_output=True,text=True)
+            plan=subprocess.run([*args,'-s','install','python3-tk'],env=env,check=True,capture_output=True,text=True).stdout
+        selected={(match.group(1).split(':')[0],match.group(2)) for line in plan.splitlines()
+                  if (match:=re.match(r'^Inst (\S+) \((\S+)',line))}
+        if not selected or not any(name=='python3-tk' for name,_ in selected):
+            raise ValueError(f'{version} のGUI依存部品を解決できません')
+        found=set(); stanzas=[];dest.mkdir(parents=True)
+        for stanza in (archive/'Packages').read_text(encoding='utf-8').split('\n\n'):
+            fields=dict(line.split(': ',1) for line in stanza.splitlines() if ': ' in line and not line.startswith(' '))
+            key=(fields.get('Package'),fields.get('Version'))
+            if key in selected:
+                name=Path(fields['Filename']).name
+                shutil.copy2(archive/name,dest/name)
+                stanzas.append(stanza);found.add(key)
+        if found != selected:
+            raise ValueError(f'{version} のGUI用部品が不足しています')
+        (dest/'Packages').write_text('\n\n'.join(stanzas)+'\n\n',encoding='utf-8')
+        with gzip.open(dest/'Packages.gz','wb') as stream:
+            stream.write((dest/'Packages').read_bytes())
+        write_json(dest/'OS-RELEASE.json',{'codename':version,'architecture':'arm64','requested':['python3-tk']})
+        count=verify_apt_archive(dest,version,gui_only=True)
+        print(f'{version} 人数計測GUI依存部品 {count} 個',flush=True)
+
+
+def pack_people_addon(source, output):
+    source, output = source.resolve(), output.resolve()
+    if output.exists():
+        raise FileExistsError(output)
+    verify_people_image(source, ADDON_IMAGE)
+    verify_bridge_source(source, 'presence-logger-bridge:latest')
+    core = {name: digest(source/name) for name in ADDON_CORE_FILES}
+    image = inspect_image(ADDON_IMAGE)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.people-addon-', dir=output.parent) as temp:
+        stage = Path(temp)/'package'
+        stage.mkdir()
+        for name in ADDON_MODULE_FILES:
+            target = stage/'module'/name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source/name, target)
+        for name in ('ADD-PEOPLE-COUNTER.sh', '人数計測モジュール導入.desktop', 'PEOPLE-ADDON.md'):
+            shutil.copy2(source/'portable'/name, stage/name)
+        (stage/'人数計測モジュール導入.desktop').chmod(0o755)
+        shutil.copy2(source/'scripts/portable-package.py', stage/'install.py')
+        copy_gui_dependencies(source,stage)
+        docker('image','save','-o',str(stage/'images.tar'),ADDON_IMAGE)
+        files = {str(p.relative_to(stage)):digest(p) for p in stage.rglob('*') if p.is_file()}
+        write_json(stage/'manifest.json', {'format':1, 'kind':ADDON_KIND, 'architecture':'arm64',
+                   'roles':[ADDON_KIND], 'images':[image], 'core':core, 'offline_os':True,
+                   'people_counter_gui':True, 'os_versions':list(OS_PACKAGES), 'files':files})
+        verify(stage)
+        os.replace(stage,output)
+    print(f'人数計測追加パッケージ完成: {output}',flush=True)
+
+
+def addon_parent_file(repo, name):
+    path = repo/name
+    if (path.is_symlink() or not path.resolve().is_relative_to(repo) or
+            any(parent.is_symlink() for parent in path.parents if parent != repo and parent.is_relative_to(repo))):
+        raise ValueError(f'親機の配置先が不正です: {name}')
+    return path
+
+
+def addon_check(package, repo, *, desktop=None):
+    package, repo = package.resolve(), repo.resolve()
+    manifest = verify(package)
+    if (manifest.get('kind') != ADDON_KIND or set(manifest.get('core', {})) != set(ADDON_CORE_FILES)
+            or len(manifest.get('images', [])) != 1 or manifest['images'][0]['tag'] != ADDON_IMAGE
+            or manifest.get('people_counter_gui') is not True or set(offline_versions(manifest)) != set(OS_PACKAGES)):
+        raise ValueError('人数計測追加専用パッケージが必要です')
+    package_archive(package, manifest, current_os())
+    for name, expected in manifest['core'].items():
+        path = addon_parent_file(repo,name)
+        if not path.is_file() or digest(path) != expected:
+            raise ValueError(f'対応版の親機アプリが必要です（基盤ファイル不一致: {name}）')
+    code = 'import hashlib,json,pathlib; p=pathlib.Path("/app/services/bridge/src"); print(json.dumps({x:hashlib.sha256((p/x).read_bytes()).hexdigest() for x in ("main.py","record.py","record_sender.py")}))'
+    labels = json.loads(docker('container','inspect','--format','{{json .Config.Labels}}','presence-bridge',capture=True))
+    working_dir=Path(labels.get('com.docker.compose.project.working_dir') or '')
+    if (labels.get('com.docker.compose.project') != 'presence-logger' or not working_dir.is_absolute()
+            or working_dir.resolve() != repo):
+        raise ValueError('稼働中の親機と追加先の配置場所が一致しません')
+    running = json.loads(docker('exec','presence-bridge','python','-c',code,capture=True))
+    expected = {Path(name).name: sha for name,sha in manifest['core'].items() if name.startswith('services/bridge/src/')}
+    if running != expected:
+        raise ValueError('稼働中のBridgeが人数計測対応版と一致しません')
+    for name in ADDON_MODULE_FILES:
+        source = package/'module'/name
+        path = addon_parent_file(repo,name)
+        if not source.is_file() or (path.exists() and (not path.is_file() or digest(path) != digest(source))):
+            raise ValueError(f'既存モジュールファイルと競合します: {name}')
+    if desktop is None:
+        desktop = Path(subprocess.check_output(['xdg-user-dir','DESKTOP'],text=True).strip())
+        if not desktop.is_absolute() or not desktop.resolve().is_relative_to(Path.home().resolve()):
+            raise ValueError('ユーザーのデスクトップを確認できません')
+    desktop = desktop.resolve()
+    tool = desktop/'presence-tools/connect-factory-wifi.sh'
+    if (tool.is_symlink() or not tool.is_file() or
+            digest(tool) != manifest['core']['desktop/presence-tools/connect-factory-wifi.sh']):
+        raise ValueError('デスクトップの工場Wi-Fi接続ツールを対応版に更新してください')
+    launcher = desktop/ADDON_LAUNCHER
+    content = (package/'module/desktop/launchers'/ADDON_LAUNCHER).read_text(encoding='utf-8').replace('__REPO_DIR__',str(repo))
+    if launcher.is_symlink() or (launcher.exists() and (not launcher.is_file() or launcher.read_text(encoding='utf-8') != content)):
+        raise ValueError('既存の人数計測アイコンと競合します')
+    names=docker('container','ls','-a','--filter','name=^/presence-people-counter$','--format','{{.Names}}',capture=True).splitlines()
+    if 'presence-people-counter' in names:
+        state=docker('container','inspect','--format','{{.State.Running}} {{.Image}}','presence-people-counter',capture=True).strip().split()
+        if state != ['false',manifest['images'][0]['id']]:
+            raise ValueError('稼働中または別版の人数計測コンテナがあります。既存データを保護して中止します')
+    tags=docker('image','ls','--filter','reference='+ADDON_IMAGE,'--format','{{.Repository}}:{{.Tag}}',capture=True).splitlines()
+    image_present=ADDON_IMAGE in tags
+    if image_present and inspect_image(ADDON_IMAGE) != manifest['images'][0]:
+        raise ValueError('別版の人数計測イメージが存在します。既存データを保護して中止します')
+    parts=addon_parent_file(repo,'.kit/portable-people-gui')
+    if parts.exists():
+        if not parts.is_dir():
+            raise ValueError('既存の再配布用部品フォルダと競合します')
+        for version in OS_PACKAGES:
+            verify_apt_archive(addon_parent_file(repo,f'.kit/portable-people-gui/{version}/apt'),version,gui_only=True)
+    print('対応版親機・追加パッケージ・既存構成の確認に成功しました',flush=True)
+    return manifest,launcher,content,image_present
+
+
+def install_new_file(path, data, mode):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent) as out:
+        out.write(data)
+        out.flush()
+        os.fsync(out.fileno())
+        os.chmod(out.name,mode)
+        # A competing installation can never overwrite a file created in the meantime.
+        os.link(out.name,path)
+
+
+def install_people_addon(package, repo, *, desktop=None):
+    package, repo = package.resolve(), repo.resolve()
+    manifest,launcher,content,image_present = addon_check(package,repo,desktop=desktop)
+    # Only the optional image is loaded; never recreate an existing container or volume.
+    if not image_present:
+        docker('image','load','-i',str(package/'images.tar'))
+    if inspect_image(ADDON_IMAGE) != manifest['images'][0]:
+        raise ValueError('追加イメージの照合失敗')
+    # Keep both archives available for subsequent offline module repackaging.
+    parts = addon_parent_file(repo,".kit/portable-people-gui")
+    if not parts.exists():
+        parts.parent.mkdir(parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='.people-deps-',dir=parts.parent) as temp:
+            stage=Path(temp)/'parts'
+            for version in OS_PACKAGES:
+                target=stage/version/'apt'
+                shutil.copytree(package_archive(package,manifest,version),target)
+                verify_apt_archive(target,version,gui_only=True)
+            if parts.exists():
+                raise FileExistsError(parts)
+            os.replace(stage,parts)
+    for name in ADDON_MODULE_FILES:
+        dest = addon_parent_file(repo,name)
+        if not dest.exists():
+            install_new_file(dest,(package/'module'/name).read_bytes(),0o755 if name.endswith(('.py','.desktop')) else 0o644)
+    if not launcher.exists():
+        install_new_file(launcher,content.encode('utf-8'),0o755)
+    subprocess.run(['desktop-file-validate',str(launcher)],check=True)
+    print('人数計測モジュールを導入しました。デスクトップから設定して開始してください。',flush=True)
 
 
 def install(package, destination, role):
@@ -474,12 +694,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='action', required=True)
     p = sub.add_parser('pack');p.add_argument('--output', type=Path, required=True);p.add_argument('--include-camera', action='store_true');p.add_argument('--include-os-deps', action='store_true');p.add_argument('--include-people-counter', action='store_true')
+    p = sub.add_parser('pack-people-addon');p.add_argument('--output',type=Path,required=True)
+    for action in ('check-people-addon','install-people-addon'):
+        p = sub.add_parser(action);p.add_argument('package',type=Path);p.add_argument('--repo',type=Path,default=Path.home()/'projects/presence-logger')
     p = sub.add_parser('fetch-bookworm');p.add_argument('--output',type=Path,required=True)
     p = sub.add_parser('prepare-os');p.add_argument('package',type=Path);p.add_argument('--check-only',action='store_true')
     p = sub.add_parser('verify');p.add_argument('package',type=Path)
     p = sub.add_parser('install');p.add_argument('package',type=Path);p.add_argument('--destination',type=Path,required=True);p.add_argument('--role',choices=['hub','hub-camera'],default='hub')
     args=parser.parse_args()
     if args.action=='pack':pack(ROOT,args.output,args.include_camera,args.include_os_deps,include_people_counter=args.include_people_counter)
+    elif args.action=='pack-people-addon':pack_people_addon(ROOT,args.output)
+    elif args.action=='check-people-addon':addon_check(args.package,args.repo)
+    elif args.action=='install-people-addon':install_people_addon(args.package,args.repo)
     elif args.action=='fetch-bookworm':fetch_bookworm(args.output)
     elif args.action=='prepare-os':prepare_os(args.package,check_only=args.check_only)
     elif args.action=='verify':

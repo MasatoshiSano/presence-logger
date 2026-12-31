@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=人数計測モジュール導入
+Comment=既存の対応版親機に人数計測を追加
+Exec=/usr/bin/python3 -c "import pathlib,sys,subprocess,shlex,urllib.parse,os; a=os.environ.get('GIO_LAUNCHED_DESKTOP_FILE') or (sys.argv[1] if len(sys.argv)>1 else ''); p=pathlib.Path(urllib.parse.unquote(urllib.parse.urlsplit(a).path) if a.startswith('file:') else a) if a else pathlib.Path.cwd(); d=p if p.is_dir() else p.resolve().parent; valid=lambda x: all((x/n).is_file() for n in ('ADD-PEOPLE-COUNTER.sh','install.py','manifest.json')); d=d if valid(d) else pathlib.Path(subprocess.check_output(['zenity','--file-selection','--directory','--title=人数計測モジュールのフォルダを選択'],text=True).strip()); assert valid(d), 'Presence Logger package missing'; subprocess.run(['lxterminal','-t','人数計測モジュール導入','-e','bash '+shlex.quote(str(d.resolve()/'ADD-PEOPLE-COUNTER.sh'))])" %k
+Icon=system-software-install
+Terminal=false
+Categories=Settings;
