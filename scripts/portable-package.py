@@ -360,7 +360,7 @@ def verify_people_image(source, image):
     if json.loads(docker('run','--rm','--pull','never','--network','none','--entrypoint','python',image,'-c',code,capture=True)) != expected:
         raise ValueError('人数計測イメージと現在のソースが一致しません')
     docker('run','--rm','--pull','never','--network','none','--entrypoint','python',image,'-c',
-           "import cryptography; from services.detector.src.inference import PersonDetector; PersonDetector.from_model_path(model_path='/opt/models/efficientdet_lite0.tflite', score_threshold=.5, target_category='person')")
+           "import cryptography,hashlib,pathlib; from services.detector.src.people_inference import PeopleDetector,MODEL_PATH,MODEL_SHA256; assert hashlib.sha256(pathlib.Path(MODEL_PATH).read_bytes()).hexdigest()==MODEL_SHA256; PeopleDetector(.2)")
 
 
 def pack(source, output, include_camera, include_os=False, *, include_people_counter=False):
@@ -440,6 +440,8 @@ ADDON_CORE_FILES = (
 ADDON_MODULE_FILES = (
     "config/people-counter.json.example", "scripts/people-counter-settings.py",
     "services/detector/src/people_config.py", "services/detector/src/people_counter.py",
+    "services/detector/src/people_inference.py", "services/detector/Dockerfile.people-counter",
+    "services/detector/models/YOLOX-LICENSE.txt",
     "desktop/launchers/" + ADDON_LAUNCHER,
 )
 

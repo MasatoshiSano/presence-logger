@@ -2,5 +2,6 @@
   "table_name": "",
   "station": ["", "", ""],
   "interval_seconds": 60,
+  "score_threshold": 0.2,
   "roi": [0.0, 0.0, 1.0, 1.0]
 }

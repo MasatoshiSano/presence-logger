@@ -64,3 +64,6 @@ wifi-switch.conf
 
 # USB キットの展開先（親からコピーしたイメージ・origin）
 .kit/
+
+# Downloaded model weights
+services/detector/models/yolox.onnx

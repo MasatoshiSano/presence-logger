@@ -1,0 +1,21 @@
+FROM python:3.11-slim-bookworm
+
+# OpenCV runtime libraries.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libgl1 libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY requirements.txt requirements-runtime.txt ./
+RUN pip install --no-cache-dir -r requirements.txt -r requirements-runtime.txt
+
+COPY src/ ./services/detector/src/
+COPY models/yolox.onnx /opt/models/yolox.onnx
+COPY models/YOLOX-LICENSE.txt /opt/models/YOLOX-LICENSE.txt
+RUN echo "c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063  /opt/models/yolox.onnx" | sha256sum -c -
+
+ENV PYTHONUNBUFFERED=1
+ENV PYTHONPATH=/app
+
+CMD ["python", "-m", "services.detector.src.people_counter"]

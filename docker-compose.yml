@@ -44,11 +44,13 @@ services:
 
   people-counter:
     image: presence-logger-people-counter:latest
-    build: ./services/detector
+    build:
+      context: ./services/detector
+      dockerfile: Dockerfile.people-counter
     container_name: presence-people-counter
     profiles: ["people-counter"]
     restart: unless-stopped
-    command: ["python", "-m", "services.detector.src.people_counter"]
+    command: ["python", "-c", "from services.detector.src.people_inference import PeopleDetector; from services.detector.src.people_counter import main; raise SystemExit(main())"]
     depends_on: [mosquitto, bridge]
     networks: [presence-net]
     devices:

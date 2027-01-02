@@ -9,8 +9,8 @@
 1. USBカメラを接続し `/dev/video0` として認識されていることを確認します。既存のENTER/EXIT用detectorが同じカメラを使用する場合は停止してください。
 2. デスクトップの「親機カメラ人数計測」をダブルクリックします。画面の案内に沿って3ステップで設定できます。
 3. **記録先・設備を選ぶ**。親機に登録済みの許可テーブルと設備情報が一覧になります。接続先やパスワードの入力は不要です。以前保存した情報が現在の登録と異なる場合は、既存設定を保全して選択し直すよう案内します。
-4. **計測範囲・間隔を選ぶ**。「プレビュー」を押し、カメラ映像の上で数えたい範囲をドラッグします。人の検出枠の中心が緑の範囲内にあるとき1人として数えます。全画面も選べます。記録間隔は一覧から選択できます。
-5. **確認・保存する**。記録先・設備・間隔・範囲を確認して設定を保存します。続けて「計測開始」を押すと確認画面が開き、承認後に計測を開始します。「計測停止」で新規計測を停止できます。送信待ちの記録は再開始時に継続します。
+4. **計測範囲・間隔・感度を選ぶ**。「プレビュー」を押し、カメラ映像の上で数えたい範囲をドラッグします。人の検出枠の中心が緑の範囲内にあるとき1人として数えます。全画面も選べます。記録間隔は一覧から選択できます。検出感度は10～90%の判定基準で調整でき、新規設定は20%です。数値が低いほど人を検出しやすくなり、誤検出も増える場合があります。
+5. **確認・保存する**。記録先・設備・間隔・範囲・感度を確認して設定を保存します。続けて「計測開始」を押すと確認画面が開き、承認後に計測を開始します。「計測停止」で新規計測を停止できます。送信待ちの記録は再開始時に継続します。
 
 登録済みの情報が不足する場合は管理者が親機の許可テーブル（`ORACLE_RECORD_TABLES` または既定テーブル）と設備情報を設定してください。人数を `T1_STATUS` 列に入れる運用に適したテーブルを選ぶ必要があります。オフライン時の宛先を確定できる単一Oracleプロファイルの親機を対象にします。プロファイルを変更するときは、人数計測を停止し未送信記録を確認してください。
 
@@ -26,10 +26,10 @@ MQTTへの送信前に専用SQLite台帳（Docker volume `people-counter-data`�
 
 ## モジュールの準備と再配布
 
-オンラインの準備機では既存検知用モデルを `services/detector/models/efficientdet_lite0.tflite` に置き、`docker compose --profile people-counter build people-counter` でイメージを構築します。
+オンラインの準備機では[モデル取得手順](../services/detector/models/README.md)に沿ってYOLOXモデルを取得し、`docker compose --profile people-counter build people-counter` でイメージを構築します。
 
 `python3 scripts/portable-package.py pack --include-os-deps --include-people-counter --output <新しいフォルダ>` でBookworm/Trixie対応オフライン配布物へ人数計測イメージを同梱できます。既存パッケージへの導入では同じ親機構成を維持します。GUIはRaspberry Pi OS DesktopのPython Tkinterを利用します。
 
 GUIを使用できない場合は `config/people-counter.json.example` を `.kit/people-counter.json` へコピーし、同じ設定を編集して、`sudo docker compose --profile people-counter up -d --no-deps --no-build --pull never people-counter` で開始します。`sudo docker compose --profile people-counter stop people-counter` で停止します。既存の人数計測用Docker volumeは保持してください。
 
-既存の対応版親機への追加モジュールのみの配布には `python3 scripts/portable-package.py pack-people-addon --output <新しいフォルダ>` を使えます。USB上の「人数計測モジュール導入」をダブルクリックしてください。既存の設定、記録、稼働コンテナは保護し、計測開始は別操作です。
+既存の対応版親機への追加モジュールのみの配布には `python3 scripts/portable-package.py pack-people-addon --output <新しいフォルダ>` を使えます。USB上の「人数計測モジュール導入」をダブルクリックしてください。既存の設定、記録、稼働コンテナは保護し、計測開始は別操作です。旧版の親機には対応する親機モジュールと人数計測イメージの両方の更新が必要です。旧アドオンを上書きする操作ではありません。

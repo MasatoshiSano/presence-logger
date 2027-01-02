@@ -12,6 +12,7 @@ class PeopleConfig:
     station: tuple[str, str, str]
     interval_seconds: int
     roi: tuple[float, float, float, float]
+    score_threshold: float = .5
 
     @classmethod
     def from_dict(cls, data: dict) -> "PeopleConfig":
@@ -35,7 +36,10 @@ class PeopleConfig:
         left, top, right, bottom = roi
         if not (0 <= left < right <= 1 and 0 <= top < bottom <= 1):
             raise ValueError("画角は0～1の範囲内で、幅と高さを正にしてください")
-        return cls(table, tuple(station), interval, tuple(roi))
+        threshold = data.get("score_threshold", .5)
+        if type(threshold) not in (int, float) or not math.isfinite(threshold) or not .1 <= threshold <= .9:
+            raise ValueError("検出感度の判定基準は10～90%にしてください")
+        return cls(table, tuple(station), interval, tuple(roi), float(threshold))
 
     @classmethod
     def load(cls, path: Path) -> "PeopleConfig":

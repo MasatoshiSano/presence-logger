@@ -33,6 +33,6 @@
 
 ## 親機USBカメラの人数計測（追加モジュール）
 
-USBカメラを接続し、親機デスクトップの「親機カメラ人数計測」で登録済みの記録先・設備、計測範囲、記録間隔を3ステップで選択できます。既存の子機受信と同時に利用でき、人数計測は手動の開始操作まで動作しません。追加モジュールのイメージをオフラインパッケージに含めるには `pack --include-os-deps --include-people-counter --output <新しいフォルダ>` を使用します。利用者向けのスクリーンショット付き操作ガイド `docs/PEOPLE-COUNTER-USER-GUIDE.md` と `docs/PEOPLE-COUNTER.md` を参照してください。
+USBカメラを接続し、親機デスクトップの「親機カメラ人数計測」で登録済みの記録先・設備、計測範囲、記録間隔、検出感度を3ステップで選択できます。既存の子機受信と同時に利用でき、人数計測は手動の開始操作まで動作しません。追加モジュールのイメージをオフラインパッケージに含めるには `pack --include-os-deps --include-people-counter --output <新しいフォルダ>` を使用します。利用者向けのスクリーンショット付き操作ガイド `docs/PEOPLE-COUNTER-USER-GUIDE.md` と `docs/PEOPLE-COUNTER.md` を参照してください。
 
-既存の対応版親機へ人数計測機能だけを配る場合は `python3 scripts/portable-package.py pack-people-addon --output <新しいフォルダ>` で単体パッケージを作成し、導入先で「人数計測モジュール導入」をダブルクリックします。詳細は `portable/PEOPLE-ADDON.md` を参照してください。
+同じ版の対応親機へ人数計測機能だけを配る場合は `python3 scripts/portable-package.py pack-people-addon --output <新しいフォルダ>` で単体パッケージを作成し、導入先で「人数計測モジュール導入」をダブルクリックします。詳細は `portable/PEOPLE-ADDON.md` を参照してください。

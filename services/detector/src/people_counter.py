@@ -95,7 +95,7 @@ def main() -> int:
     from clock_sync import record_clock_token, synchronize
     import paho.mqtt.client as mqtt
     from services.detector.src.camera import Camera, CameraOpenError
-    from services.detector.src.inference import PersonDetector
+    from services.detector.src.people_inference import PeopleDetector
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     config = PeopleConfig.load(Path(os.environ.get("PEOPLE_CONFIG", "/etc/presence-logger/people-counter.json")))
@@ -114,8 +114,7 @@ def main() -> int:
     client.reconnect_delay_set(min_delay=1, max_delay=60)
     transport = AckSession(client, TOPIC, store, timeout=0.5, resend_after=RETRY_SECONDS,
                            target_device=device)
-    detector = PersonDetector.from_model_path(model_path="/opt/models/efficientdet_lite0.tflite",
-                                              score_threshold=.5, target_category="person")
+    detector = PeopleDetector(config.score_threshold)
     camera = Camera(device="/dev/video0", width=640, height=480, warmup_frames=5)
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())

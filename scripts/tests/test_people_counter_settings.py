@@ -20,8 +20,8 @@ def test_choices_from_parent_and_selection_only():
     assert module.selected_label(destinations,'',first=True)==''
     assert module.selected_label(stations,None,first=True)
     data=module.build_selection(destinations,stations,intervals,next(iter(destinations)),next(iter(stations)),
-                                '1分ごと（標準）',[.1,.2,.8,.9])
-    assert data=={'table_name':'MOCK_COUNT','station':['1','2','3'],'interval_seconds':60,'roi':[.1,.2,.8,.9]}
+                                '1分ごと（標準）',[.1,.2,.8,.9],.3)
+    assert data=={'table_name':'MOCK_COUNT','station':['1','2','3'],'interval_seconds':60,'roi':[.1,.2,.8,.9],'score_threshold':.3}
 
 
 def test_saved_configuration_is_preserved_as_selection():
@@ -47,6 +47,7 @@ def fake_settings():
     obj.table=SimpleNamespace(get=lambda:next(iter(destinations)))
     obj.station=SimpleNamespace(get=lambda:next(iter(stations)))
     obj.interval=SimpleNamespace(get=lambda:'1分ごと（標準）')
+    obj.threshold=SimpleNamespace(get=lambda:"30")
     obj.roi=[.1,.2,.8,.9];obj.window=None
     return obj
 
@@ -70,6 +71,7 @@ def test_save_uses_only_selected_values_and_never_starts(monkeypatch,tmp_path):
     settings.save()
     assert module.PeopleConfig.load(target).table_name=='MOCK_COUNT'
     assert module.PeopleConfig.load(target).roi==(.1,.2,.8,.9)
+    assert module.PeopleConfig.load(target).score_threshold==.3
 
 
 def test_read_parent_choices_does_not_expose_docker_error(monkeypatch):
@@ -127,3 +129,21 @@ def test_start_rechecks_file_modified_during_confirmation(monkeypatch,tmp_path):
     with pytest.raises(ValueError,match='確認中'):
         settings.start()
     assert json.loads(target.read_text())==changed
+
+
+@pytest.mark.parametrize("invalid", [True, "0.3", 0, 1, float("nan"), float("inf")])
+def test_invalid_sensitivity_rejected(invalid):
+    with pytest.raises(ValueError):
+        module.PeopleConfig.from_dict(dict(SAVED, table_name="MOCK_COUNT", station=["1","2","3"], score_threshold=invalid))
+
+def test_legacy_sensitivity():
+    assert module.PeopleConfig.from_dict(dict(SAVED,table_name="MOCK_COUNT",station=["1","2","3"])).score_threshold==.5
+
+
+def test_old_image_rejected(monkeypatch):
+    settings=fake_settings()
+    monkeypatch.setattr(module,'CAMERA',str(REPO_ROOT/'config/people-counter.json.example'))
+    monkeypatch.setattr(module,'running',lambda _:False)
+    monkeypatch.setattr(module,'command',lambda *a,**k:'{}')
+    with pytest.raises(RuntimeError,match='版が一致'):
+        settings.check_camera()

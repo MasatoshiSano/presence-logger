@@ -3,6 +3,7 @@
 import base64
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -134,11 +135,11 @@ def selected_label(options, value, *, first=False):
     return next(iter(options)) if first and empty and len(options)==1 else ''
 
 
-def build_selection(destinations, stations, intervals, table, station, interval, roi):
+def build_selection(destinations, stations, intervals, table, station, interval, roi, score_threshold):
     if table not in destinations or station not in stations or interval not in intervals:
         raise ValueError('記録先、設備、記録間隔を選択してください')
     data={'table_name':destinations[table], 'station':list(stations[station]),
-          'interval_seconds':intervals[interval], 'roi':list(roi)}
+          'interval_seconds':intervals[interval], 'roi':list(roi), 'score_threshold':score_threshold}
     PeopleConfig.from_dict(data)
     return data
 
@@ -153,6 +154,7 @@ class Settings:
         self.station = tk.StringVar()
         self.interval = tk.StringVar()
         self.roi = list(data["roi"])
+        self.threshold = tk.StringVar(value=format(data.get("score_threshold", .5)*100, ".9g"))
         self.image = None
         self.origin = None
         self.frame_available = False
@@ -177,6 +179,11 @@ class Settings:
         ttk.Label(second,text="記録間隔").pack(anchor="w")
         self.interval_menu=ttk.Combobox(second,textvariable=self.interval,state="readonly",width=34)
         self.interval_menu.pack(anchor="w",pady=(3,8))
+        sensitivity=ttk.Frame(second)
+        sensitivity.pack(fill="x",pady=(0,4))
+        ttk.Label(sensitivity,text="検出感度（判定基準）").pack(side="left")
+        ttk.Spinbox(sensitivity,from_=10,to=90,increment=5,textvariable=self.threshold,width=6).pack(side="left",padx=8)
+        ttk.Label(sensitivity,text="%  数値が低いほど高感度").pack(side="left")
         ttk.Label(second,text="カメラをプレビューし、数えたい範囲をドラッグしてください。\n緑の枠に中心が入った人を数えます。画面全体でも保存できます。",wraplength=640).pack(anchor="w",pady=4)
         self.canvas=tk.Canvas(second,width=640,height=480,bg="#22323e",highlightthickness=0)
         self.canvas.pack()
@@ -228,21 +235,25 @@ class Settings:
             self.choice_status.set('前回設定の記録先または設備が現在の登録と一致しません。保存済み設定は保持されています。使用する項目を選び直してください。')
 
     def selected_data(self):
-        return build_selection(self.destinations,self.stations,self.intervals,self.table.get(),self.station.get(),self.interval.get(),self.roi)
+        try:
+            threshold = float(self.threshold.get()) / 100
+        except ValueError as exc:
+            raise ValueError("検出感度を10～90の数値で指定してください") from exc
+        return build_selection(self.destinations,self.stations,self.intervals,self.table.get(),self.station.get(),self.interval.get(),self.roi,threshold)
 
     def next_step(self):
         if self.step==0 and (self.table.get() not in self.destinations or self.station.get() not in self.stations):
             raise ValueError('記録先と設備を選択してください。選択肢がない場合は登録情報を読み直してください。')
         if self.step==1:
             data=self.selected_data()
-            self.summary.set('記録先  '+self.table.get()+'\n\n設備  '+self.station.get()+'\n\n記録間隔  '+self.interval.get()+'\n\n'+self.region_text.get())
+            self.summary.set('記録先  '+self.table.get()+'\n\n設備  '+self.station.get()+'\n\n記録間隔  '+self.interval.get()+'\n\n検出感度  '+format(data['score_threshold']*100,'.9g')+'%'+'\n\n'+self.region_text.get())
         self.show_step(self.step+1)
 
     def show_step(self, step):
         self.step=max(0,min(2,step))
         for page in self.pages:page.pack_forget()
         self.pages[self.step].pack(fill="both",expand=True)
-        self.heading.config(text=("1 / 3  記録先・設備を選ぶ","2 / 3  計測範囲・間隔を選ぶ","3 / 3  確認・保存する")[self.step])
+        self.heading.config(text=("1 / 3  記録先・設備を選ぶ","2 / 3  計測範囲・間隔・感度を選ぶ","3 / 3  確認・保存する")[self.step])
         self.back_button.config(state="normal" if self.step else "disabled")
         self.next_button.config(state="normal" if self.step<2 else "disabled")
 
@@ -312,6 +323,22 @@ class Settings:
         if running("presence-detector"):
             raise RuntimeError("既存カメラ検知が動作中です。停止してから操作してください")
         command("docker", "image", "inspect", IMAGE)
+        names = ("people_config.py", "people_counter.py", "people_inference.py")
+        source = REPO / "services/detector/src"
+        expected = {name: hashlib.sha256((source / name).read_bytes()).hexdigest() for name in names}
+        check = """import hashlib,json,pathlib
+from services.detector.src.people_inference import MODEL_PATH,MODEL_SHA256
+assert hashlib.sha256(pathlib.Path(MODEL_PATH).read_bytes()).hexdigest()==MODEL_SHA256
+root=pathlib.Path('/app/services/detector/src')
+print(json.dumps({name:hashlib.sha256((root/name).read_bytes()).hexdigest() for name in ('people_config.py','people_counter.py','people_inference.py')}))
+"""
+        try:
+            actual = json.loads(command("docker", "run", "--rm", "--pull", "never", "--network", "none",
+                                        "--entrypoint", "python", IMAGE, "-c", check))
+        except (ValueError, subprocess.SubprocessError) as exc:
+            raise RuntimeError("人数計測イメージの更新が必要です。管理者に確認してください。") from exc
+        if actual != expected:
+            raise RuntimeError("人数計測イメージと設定画面の版が一致しません。管理者に確認してください。")
 
     def validated_data(self):
         data=self.selected_data()
